@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -325,4 +326,308 @@ func TestTaskRepository_ClaimNext_DatabaseError(t *testing.T) {
 	t.Skip("requires an injectable database layer")
 }
 
-var _ = fmt.Sprintf
+func TestTaskRepository_SuccessfulRetryFlow(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	id := "test-retry-success-001"
+	insertTestTask(t, db, id, "pending")
+
+	// 1. Initial claim: status -> processing, attempts = 1
+	claimed, ok, err := repo.ClaimNext(ctx)
+	if err != nil {
+		t.Fatalf("ClaimNext() error = %v", err)
+	}
+	if !ok || claimed.ID != id {
+		t.Fatalf("expected to claim task %q, got ok=%v, id=%q", id, ok, claimed.ID)
+	}
+	if claimed.Attempts != 1 {
+		t.Errorf("claimed Attempts = %d, want 1", claimed.Attempts)
+	}
+	if claimed.LastAttemptAt == nil {
+		t.Error("claimed LastAttemptAt is nil, want non-nil")
+	}
+
+	// 2. Retryable failure: schedule retry for available_at in the past so it's immediately claimable
+	retryErr := "temporary network timeout"
+	pastAvailableAt := time.Now().Add(-100 * time.Millisecond)
+	if err := repo.ScheduleRetry(ctx, id, pastAvailableAt, retryErr); err != nil {
+		t.Fatalf("ScheduleRetry() error = %v", err)
+	}
+
+	retriedTask, err := repo.GetByID(ctx, id)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if retriedTask.Status != task.StatusRetryWait {
+		t.Errorf("Status = %q, want %q", retriedTask.Status, task.StatusRetryWait)
+	}
+	if retriedTask.LastError == nil || *retriedTask.LastError != retryErr {
+		t.Errorf("LastError = %v, want %q", retriedTask.LastError, retryErr)
+	}
+	if retriedTask.Attempts != 1 {
+		t.Errorf("Attempts = %d, want 1", retriedTask.Attempts)
+	}
+
+	// 3. Second claim: status -> processing, attempts = 2
+	claimed2, ok, err := repo.ClaimNext(ctx)
+	if err != nil {
+		t.Fatalf("ClaimNext() 2nd time error = %v", err)
+	}
+	if !ok || claimed2.ID != id {
+		t.Fatalf("expected to claim task %q on retry, got ok=%v, id=%q", id, ok, claimed2.ID)
+	}
+	if claimed2.Attempts != 2 {
+		t.Errorf("claimed Attempts = %d, want 2", claimed2.Attempts)
+	}
+
+	// 4. Successful execution: complete task
+	if err := repo.Complete(ctx, id); err != nil {
+		t.Fatalf("Complete() error = %v", err)
+	}
+
+	completedTask, err := repo.GetByID(ctx, id)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if completedTask.Status != task.StatusCompleted {
+		t.Errorf("Status = %q, want %q", completedTask.Status, task.StatusCompleted)
+	}
+	if completedTask.Attempts != 2 {
+		t.Errorf("Attempts = %d, want 2", completedTask.Attempts)
+	}
+	if completedTask.LastError != nil {
+		t.Errorf("LastError after completion = %v, want nil", completedTask.LastError)
+	}
+}
+
+func TestTaskRepository_ExhaustedAttempts(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	id := "test-exhausted-001"
+	insertTestTask(t, db, id, "pending")
+
+	maxAttempts := 5
+
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		claimed, ok, err := repo.ClaimNext(ctx)
+		if err != nil {
+			t.Fatalf("attempt %d: ClaimNext() error = %v", attempt, err)
+		}
+		if !ok || claimed.ID != id {
+			t.Fatalf("attempt %d: expected to claim task %q, got ok=%v, id=%q", attempt, id, ok, claimed.ID)
+		}
+		if claimed.Attempts != attempt {
+			t.Fatalf("attempt %d: Attempts = %d, want %d", attempt, claimed.Attempts, attempt)
+		}
+
+		if attempt < maxAttempts {
+			// Schedule retry
+			if err := repo.ScheduleRetry(ctx, id, time.Now().Add(-10*time.Millisecond), fmt.Sprintf("failure on attempt %d", attempt)); err != nil {
+				t.Fatalf("attempt %d: ScheduleRetry() error = %v", attempt, err)
+			}
+		} else {
+			// Max attempts exhausted: mark failed
+			if err := repo.Fail(ctx, id, "max attempts exhausted"); err != nil {
+				t.Fatalf("Fail() error = %v", err)
+			}
+		}
+	}
+
+	failedTask, err := repo.GetByID(ctx, id)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if failedTask.Status != task.StatusFailed {
+		t.Errorf("Status = %q, want %q", failedTask.Status, task.StatusFailed)
+	}
+	if failedTask.Attempts != maxAttempts {
+		t.Errorf("Attempts = %d, want %d", failedTask.Attempts, maxAttempts)
+	}
+	if failedTask.LastError == nil || *failedTask.LastError != "max attempts exhausted" {
+		t.Errorf("LastError = %v, want 'max attempts exhausted'", failedTask.LastError)
+	}
+
+	// Should not be claimed again
+	_, ok, err := repo.ClaimNext(ctx)
+	if err != nil {
+		t.Fatalf("ClaimNext() error = %v", err)
+	}
+	if ok {
+		t.Fatal("ClaimNext() claimed a failed task; want none")
+	}
+}
+
+func TestTaskRepository_PermanentFailure(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	id := "test-perm-fail-001"
+	insertTestTask(t, db, id, "pending")
+
+	claimed, ok, err := repo.ClaimNext(ctx)
+	if err != nil {
+		t.Fatalf("ClaimNext() error = %v", err)
+	}
+	if !ok || claimed.ID != id {
+		t.Fatalf("expected to claim %q, got ok=%v", id, ok)
+	}
+
+	permErr := "permanent failure: invalid json syntax"
+	if err := repo.Fail(ctx, id, permErr); err != nil {
+		t.Fatalf("Fail() error = %v", err)
+	}
+
+	failedTask, err := repo.GetByID(ctx, id)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if failedTask.Status != task.StatusFailed {
+		t.Errorf("Status = %q, want %q", failedTask.Status, task.StatusFailed)
+	}
+	if failedTask.Attempts != 1 {
+		t.Errorf("Attempts = %d, want 1", failedTask.Attempts)
+	}
+	if failedTask.LastError == nil || *failedTask.LastError != permErr {
+		t.Errorf("LastError = %v, want %q", failedTask.LastError, permErr)
+	}
+
+	// Verify not claimed again
+	_, ok, err = repo.ClaimNext(ctx)
+	if err != nil {
+		t.Fatalf("ClaimNext() error = %v", err)
+	}
+	if ok {
+		t.Fatal("ClaimNext() claimed task; want none")
+	}
+}
+
+func TestTaskRepository_DelayedRetries(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	id := "test-delayed-retry-001"
+	insertTestTask(t, db, id, "pending")
+
+	// Claim it
+	claimed, ok, err := repo.ClaimNext(ctx)
+	if err != nil || !ok {
+		t.Fatalf("ClaimNext() error=%v, ok=%v", err, ok)
+	}
+
+	// Schedule retry far in the future (10 minutes from now)
+	futureAvailableAt := time.Now().Add(10 * time.Minute)
+	if err := repo.ScheduleRetry(ctx, claimed.ID, futureAvailableAt, "rate limit exceeded"); err != nil {
+		t.Fatalf("ScheduleRetry() error = %v", err)
+	}
+
+	// Should NOT be claimable right now because available_at is in the future
+	_, ok, err = repo.ClaimNext(ctx)
+	if err != nil {
+		t.Fatalf("ClaimNext() error = %v", err)
+	}
+	if ok {
+		t.Fatal("ClaimNext() claimed task with future available_at; expected no task")
+	}
+
+	// Now move available_at to the past
+	pastAvailableAt := time.Now().Add(-1 * time.Second)
+	_, err = db.ExecContext(ctx, `UPDATE tasks SET available_at = $1 WHERE id = $2`, pastAvailableAt, id)
+	if err != nil {
+		t.Fatalf("update available_at: %v", err)
+	}
+
+	// Should now be claimed immediately!
+	claimedAfter, ok, err := repo.ClaimNext(ctx)
+	if err != nil {
+		t.Fatalf("ClaimNext() error = %v", err)
+	}
+	if !ok || claimedAfter.ID != id {
+		t.Fatalf("expected to claim %q after available_at arrived, got ok=%v, id=%q", id, ok, claimedAfter.ID)
+	}
+	if claimedAfter.Attempts != 2 {
+		t.Errorf("claimed Attempts = %d, want 2", claimedAfter.Attempts)
+	}
+}
+
+func TestTaskRepository_ConcurrentWorkers(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	const numTasks = 30
+	const numWorkers = 6
+
+	taskIDs := make([]string, numTasks)
+	for i := 0; i < numTasks; i++ {
+		taskIDs[i] = fmt.Sprintf("test-concurrent-%03d", i)
+		insertTestTask(t, db, taskIDs[i], "pending")
+	}
+
+	var claimedCount int64
+	var mu sync.Mutex
+	claimedBy := make(map[string]int) // taskID -> workerID
+	duplicateClaims := make([]string, 0)
+
+	var wg sync.WaitGroup
+	for wID := 1; wID <= numWorkers; wID++ {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+
+			for {
+				tClaimed, ok, err := repo.ClaimNext(ctx)
+				if err != nil {
+					t.Errorf("worker %d: ClaimNext() error: %v", workerID, err)
+					return
+				}
+				if !ok {
+					// No more tasks currently available
+					return
+				}
+
+				mu.Lock()
+				if prevWorker, exists := claimedBy[tClaimed.ID]; exists {
+					duplicateClaims = append(duplicateClaims, fmt.Sprintf("task %s claimed by both %d and %d", tClaimed.ID, prevWorker, workerID))
+				}
+				claimedBy[tClaimed.ID] = workerID
+				claimedCount++
+				mu.Unlock()
+
+				// Complete task
+				if err := repo.Complete(ctx, tClaimed.ID); err != nil {
+					t.Errorf("worker %d: Complete(%s) error: %v", workerID, tClaimed.ID, err)
+				}
+			}
+		}(wID)
+	}
+
+	wg.Wait()
+
+	if len(duplicateClaims) > 0 {
+		t.Fatalf("detected duplicate concurrent claims: %v", duplicateClaims)
+	}
+
+	if int(claimedCount) != numTasks {
+		t.Errorf("total claimed tasks = %d, want %d", claimedCount, numTasks)
+	}
+
+	for _, id := range taskIDs {
+		taskRow, err := repo.GetByID(ctx, id)
+		if err != nil {
+			t.Errorf("GetByID(%s) error = %v", id, err)
+			continue
+		}
+		if taskRow.Status != task.StatusCompleted {
+			t.Errorf("task %s Status = %q, want 'completed'", id, taskRow.Status)
+		}
+		if taskRow.Attempts != 1 {
+			t.Errorf("task %s Attempts = %d, want 1", id, taskRow.Attempts)
+		}
+	}
+}

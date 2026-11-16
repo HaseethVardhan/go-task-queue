@@ -19,6 +19,7 @@ type config struct {
 	MinDurationMs      *int     `json:"minDurationMs"`
 	MaxDurationMs      *int     `json:"maxDurationMs"`
 	FailureProbability *float64 `json:"failureProbability"`
+	Permanent          *bool    `json:"permanent"`
 }
 
 type simulation struct {
@@ -139,7 +140,10 @@ func (s simulation) Handle(ctx context.Context, t task.Task) error {
 
 	// Simulate a failure after the work has been performed.
 	if rand.Float64() < failureProbability {
-		return fmt.Errorf("%s: simulated execution failure", s.name)
+		if cfg.Permanent != nil && *cfg.Permanent {
+			return task.NewPermanentError(fmt.Errorf("%s: simulated permanent failure", s.name))
+		}
+		return task.NewRetryableError(fmt.Errorf("%s: simulated execution failure", s.name))
 	}
 
 	log.Printf("Task %s: %s completed successfully", t.ID, s.name)
