@@ -83,6 +83,46 @@ func insertTestTask(
 	})
 }
 
+func insertProcessingTask(
+	t *testing.T,
+	db *sql.DB,
+	id string,
+	workerID string,
+	fencingToken int64,
+	attempts int,
+	leaseExpiresAt time.Time,
+) {
+	t.Helper()
+
+	_, err := db.ExecContext(
+		context.Background(),
+		`INSERT INTO tasks (id, type, payload, status, worker_id, fencing_token, attempts, lease_expires_at)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+		id,
+		"demo",
+		[]byte(`{"message":"test"}`),
+		task.StatusProcessing,
+		workerID,
+		fencingToken,
+		attempts,
+		leaseExpiresAt,
+	)
+	if err != nil {
+		t.Fatalf("insert processing test task: %v", err)
+	}
+
+	t.Cleanup(func() {
+		_, err := db.ExecContext(
+			context.Background(),
+			`DELETE FROM tasks WHERE id = $1`,
+			id,
+		)
+		if err != nil {
+			t.Errorf("clean up test task %q: %v", id, err)
+		}
+	})
+}
+
 func TestTaskRepository_CreateAndGetByID(t *testing.T) {
 	db := openTestDB(t)
 	repo := NewTaskRepository(db)
@@ -168,7 +208,7 @@ func TestTaskRepository_ClaimNext(t *testing.T) {
 
 	insertTestTask(t, db, "claim-test-001", "pending")
 
-	got, ok, err := repo.ClaimNext(ctx)
+	got, ok, err := repo.ClaimNext(ctx, "worker-1", task.DefaultLeaseDuration)
 	if err != nil {
 		t.Fatalf("ClaimNext() error = %v", err)
 	}
@@ -177,6 +217,15 @@ func TestTaskRepository_ClaimNext(t *testing.T) {
 	}
 	if got.ID != "claim-test-001" {
 		t.Fatalf("claimed ID = %q, want %q", got.ID, "claim-test-001")
+	}
+	if got.WorkerID == nil || *got.WorkerID != "worker-1" {
+		t.Errorf("WorkerID = %v, want 'worker-1'", got.WorkerID)
+	}
+	if got.FencingToken != 1 {
+		t.Errorf("FencingToken = %d, want 1", got.FencingToken)
+	}
+	if got.LeaseExpiresAt == nil || !got.LeaseExpiresAt.After(time.Now()) {
+		t.Errorf("LeaseExpiresAt = %v, want future timestamp", got.LeaseExpiresAt)
 	}
 
 	var status string
@@ -214,7 +263,7 @@ func TestTaskRepository_ClaimNext_NoPendingTasks(t *testing.T) {
 		)
 	}
 
-	_, ok, err := repo.ClaimNext(ctx)
+	_, ok, err := repo.ClaimNext(ctx, "worker-1", task.DefaultLeaseDuration)
 	if err != nil {
 		t.Fatalf("ClaimNext() error = %v", err)
 	}
@@ -228,24 +277,25 @@ func TestTaskRepository_Complete(t *testing.T) {
 	repo := NewTaskRepository(db)
 	ctx := context.Background()
 
-	insertTestTask(t, db, "complete-test-001", "processing")
+	insertProcessingTask(t, db, "complete-test-001", "worker-1", 1, 1, time.Now().Add(30*time.Second))
 
-	if err := repo.Complete(ctx, "complete-test-001"); err != nil {
+	if err := repo.Complete(ctx, "complete-test-001", "worker-1", 1); err != nil {
 		t.Fatalf("Complete() error = %v", err)
 	}
 
-	var status string
-	err := db.QueryRowContext(
-		ctx,
-		`SELECT status FROM tasks WHERE id = $1`,
-		"complete-test-001",
-	).Scan(&status)
+	got, err := repo.GetByID(ctx, "complete-test-001")
 	if err != nil {
-		t.Fatalf("query task status: %v", err)
+		t.Fatalf("GetByID() error = %v", err)
 	}
 
-	if status != "completed" {
-		t.Errorf("status = %q, want %q", status, "completed")
+	if got.Status != "completed" {
+		t.Errorf("status = %q, want %q", got.Status, "completed")
+	}
+	if got.WorkerID != nil {
+		t.Errorf("WorkerID = %v, want nil", got.WorkerID)
+	}
+	if got.LeaseExpiresAt != nil {
+		t.Errorf("LeaseExpiresAt = %v, want nil", got.LeaseExpiresAt)
 	}
 }
 
@@ -255,7 +305,7 @@ func TestTaskRepository_Complete_InvalidStatus(t *testing.T) {
 
 	insertTestTask(t, db, "complete-pending-001", "pending")
 
-	err := repo.Complete(context.Background(), "complete-pending-001")
+	err := repo.Complete(context.Background(), "complete-pending-001", "worker-1", 1)
 	if err == nil {
 		t.Fatal("Complete() expected an error for a pending task")
 	}
@@ -265,7 +315,7 @@ func TestTaskRepository_Complete_NotFound(t *testing.T) {
 	db := openTestDB(t)
 	repo := NewTaskRepository(db)
 
-	err := repo.Complete(context.Background(), "complete-missing-001")
+	err := repo.Complete(context.Background(), "complete-missing-001", "worker-1", 1)
 	if err == nil {
 		t.Fatal("Complete() expected an error for a missing task")
 	}
@@ -276,24 +326,25 @@ func TestTaskRepository_Fail(t *testing.T) {
 	repo := NewTaskRepository(db)
 	ctx := context.Background()
 
-	insertTestTask(t, db, "fail-test-001", "processing")
+	insertProcessingTask(t, db, "fail-test-001", "worker-1", 1, 1, time.Now().Add(30*time.Second))
 
-	if err := repo.Fail(ctx, "fail-test-001"); err != nil {
+	if err := repo.Fail(ctx, "fail-test-001", "worker-1", 1); err != nil {
 		t.Fatalf("Fail() error = %v", err)
 	}
 
-	var status string
-	err := db.QueryRowContext(
-		ctx,
-		`SELECT status FROM tasks WHERE id = $1`,
-		"fail-test-001",
-	).Scan(&status)
+	got, err := repo.GetByID(ctx, "fail-test-001")
 	if err != nil {
-		t.Fatalf("query task status: %v", err)
+		t.Fatalf("GetByID() error = %v", err)
 	}
 
-	if status != "failed" {
-		t.Errorf("status = %q, want %q", status, "failed")
+	if got.Status != "failed" {
+		t.Errorf("status = %q, want %q", got.Status, "failed")
+	}
+	if got.WorkerID != nil {
+		t.Errorf("WorkerID = %v, want nil", got.WorkerID)
+	}
+	if got.LeaseExpiresAt != nil {
+		t.Errorf("LeaseExpiresAt = %v, want nil", got.LeaseExpiresAt)
 	}
 }
 
@@ -303,7 +354,7 @@ func TestTaskRepository_Fail_InvalidStatus(t *testing.T) {
 
 	insertTestTask(t, db, "fail-pending-001", "pending")
 
-	err := repo.Fail(context.Background(), "fail-pending-001")
+	err := repo.Fail(context.Background(), "fail-pending-001", "worker-1", 1)
 	if err == nil {
 		t.Fatal("Fail() expected an error for a pending task")
 	}
@@ -313,7 +364,7 @@ func TestTaskRepository_Fail_NotFound(t *testing.T) {
 	db := openTestDB(t)
 	repo := NewTaskRepository(db)
 
-	err := repo.Fail(context.Background(), "fail-missing-001")
+	err := repo.Fail(context.Background(), "fail-missing-001", "worker-1", 1)
 	if err == nil {
 		t.Fatal("Fail() expected an error for a missing task")
 	}
@@ -335,7 +386,7 @@ func TestTaskRepository_SuccessfulRetryFlow(t *testing.T) {
 	insertTestTask(t, db, id, "pending")
 
 	// 1. Initial claim: status -> processing, attempts = 1
-	claimed, ok, err := repo.ClaimNext(ctx)
+	claimed, ok, err := repo.ClaimNext(ctx, "worker-1", task.DefaultLeaseDuration)
 	if err != nil {
 		t.Fatalf("ClaimNext() error = %v", err)
 	}
@@ -345,6 +396,9 @@ func TestTaskRepository_SuccessfulRetryFlow(t *testing.T) {
 	if claimed.Attempts != 1 {
 		t.Errorf("claimed Attempts = %d, want 1", claimed.Attempts)
 	}
+	if claimed.FencingToken != 1 {
+		t.Errorf("claimed FencingToken = %d, want 1", claimed.FencingToken)
+	}
 	if claimed.LastAttemptAt == nil {
 		t.Error("claimed LastAttemptAt is nil, want non-nil")
 	}
@@ -352,7 +406,7 @@ func TestTaskRepository_SuccessfulRetryFlow(t *testing.T) {
 	// 2. Retryable failure: schedule retry for available_at in the past so it's immediately claimable
 	retryErr := "temporary network timeout"
 	pastAvailableAt := time.Now().Add(-100 * time.Millisecond)
-	if err := repo.ScheduleRetry(ctx, id, pastAvailableAt, retryErr); err != nil {
+	if err := repo.ScheduleRetry(ctx, id, "worker-1", claimed.FencingToken, pastAvailableAt, retryErr); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
 	}
 
@@ -369,9 +423,12 @@ func TestTaskRepository_SuccessfulRetryFlow(t *testing.T) {
 	if retriedTask.Attempts != 1 {
 		t.Errorf("Attempts = %d, want 1", retriedTask.Attempts)
 	}
+	if retriedTask.WorkerID != nil || retriedTask.LeaseExpiresAt != nil {
+		t.Errorf("expected WorkerID and LeaseExpiresAt cleared on retry_wait, got %v / %v", retriedTask.WorkerID, retriedTask.LeaseExpiresAt)
+	}
 
 	// 3. Second claim: status -> processing, attempts = 2
-	claimed2, ok, err := repo.ClaimNext(ctx)
+	claimed2, ok, err := repo.ClaimNext(ctx, "worker-2", task.DefaultLeaseDuration)
 	if err != nil {
 		t.Fatalf("ClaimNext() 2nd time error = %v", err)
 	}
@@ -381,9 +438,12 @@ func TestTaskRepository_SuccessfulRetryFlow(t *testing.T) {
 	if claimed2.Attempts != 2 {
 		t.Errorf("claimed Attempts = %d, want 2", claimed2.Attempts)
 	}
+	if claimed2.FencingToken != 2 {
+		t.Errorf("claimed FencingToken = %d, want 2", claimed2.FencingToken)
+	}
 
 	// 4. Successful execution: complete task
-	if err := repo.Complete(ctx, id); err != nil {
+	if err := repo.Complete(ctx, id, "worker-2", claimed2.FencingToken); err != nil {
 		t.Fatalf("Complete() error = %v", err)
 	}
 
@@ -400,6 +460,9 @@ func TestTaskRepository_SuccessfulRetryFlow(t *testing.T) {
 	if completedTask.LastError != nil {
 		t.Errorf("LastError after completion = %v, want nil", completedTask.LastError)
 	}
+	if completedTask.FencingToken != 2 {
+		t.Errorf("FencingToken after completion = %d, want 2", completedTask.FencingToken)
+	}
 }
 
 func TestTaskRepository_ExhaustedAttempts(t *testing.T) {
@@ -413,7 +476,7 @@ func TestTaskRepository_ExhaustedAttempts(t *testing.T) {
 	maxAttempts := 5
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		claimed, ok, err := repo.ClaimNext(ctx)
+		claimed, ok, err := repo.ClaimNext(ctx, "worker-1", task.DefaultLeaseDuration)
 		if err != nil {
 			t.Fatalf("attempt %d: ClaimNext() error = %v", attempt, err)
 		}
@@ -426,12 +489,12 @@ func TestTaskRepository_ExhaustedAttempts(t *testing.T) {
 
 		if attempt < maxAttempts {
 			// Schedule retry
-			if err := repo.ScheduleRetry(ctx, id, time.Now().Add(-10*time.Millisecond), fmt.Sprintf("failure on attempt %d", attempt)); err != nil {
+			if err := repo.ScheduleRetry(ctx, id, "worker-1", claimed.FencingToken, time.Now().Add(-10*time.Millisecond), fmt.Sprintf("failure on attempt %d", attempt)); err != nil {
 				t.Fatalf("attempt %d: ScheduleRetry() error = %v", attempt, err)
 			}
 		} else {
 			// Max attempts exhausted: mark failed
-			if err := repo.Fail(ctx, id, "max attempts exhausted"); err != nil {
+			if err := repo.Fail(ctx, id, "worker-1", claimed.FencingToken, "max attempts exhausted"); err != nil {
 				t.Fatalf("Fail() error = %v", err)
 			}
 		}
@@ -452,7 +515,7 @@ func TestTaskRepository_ExhaustedAttempts(t *testing.T) {
 	}
 
 	// Should not be claimed again
-	_, ok, err := repo.ClaimNext(ctx)
+	_, ok, err := repo.ClaimNext(ctx, "worker-1", task.DefaultLeaseDuration)
 	if err != nil {
 		t.Fatalf("ClaimNext() error = %v", err)
 	}
@@ -469,7 +532,7 @@ func TestTaskRepository_PermanentFailure(t *testing.T) {
 	id := "test-perm-fail-001"
 	insertTestTask(t, db, id, "pending")
 
-	claimed, ok, err := repo.ClaimNext(ctx)
+	claimed, ok, err := repo.ClaimNext(ctx, "worker-1", task.DefaultLeaseDuration)
 	if err != nil {
 		t.Fatalf("ClaimNext() error = %v", err)
 	}
@@ -478,7 +541,7 @@ func TestTaskRepository_PermanentFailure(t *testing.T) {
 	}
 
 	permErr := "permanent failure: invalid json syntax"
-	if err := repo.Fail(ctx, id, permErr); err != nil {
+	if err := repo.Fail(ctx, id, "worker-1", claimed.FencingToken, permErr); err != nil {
 		t.Fatalf("Fail() error = %v", err)
 	}
 
@@ -497,7 +560,7 @@ func TestTaskRepository_PermanentFailure(t *testing.T) {
 	}
 
 	// Verify not claimed again
-	_, ok, err = repo.ClaimNext(ctx)
+	_, ok, err = repo.ClaimNext(ctx, "worker-1", task.DefaultLeaseDuration)
 	if err != nil {
 		t.Fatalf("ClaimNext() error = %v", err)
 	}
@@ -515,19 +578,19 @@ func TestTaskRepository_DelayedRetries(t *testing.T) {
 	insertTestTask(t, db, id, "pending")
 
 	// Claim it
-	claimed, ok, err := repo.ClaimNext(ctx)
+	claimed, ok, err := repo.ClaimNext(ctx, "worker-1", task.DefaultLeaseDuration)
 	if err != nil || !ok {
 		t.Fatalf("ClaimNext() error=%v, ok=%v", err, ok)
 	}
 
 	// Schedule retry far in the future (10 minutes from now)
 	futureAvailableAt := time.Now().Add(10 * time.Minute)
-	if err := repo.ScheduleRetry(ctx, claimed.ID, futureAvailableAt, "rate limit exceeded"); err != nil {
+	if err := repo.ScheduleRetry(ctx, claimed.ID, "worker-1", claimed.FencingToken, futureAvailableAt, "rate limit exceeded"); err != nil {
 		t.Fatalf("ScheduleRetry() error = %v", err)
 	}
 
 	// Should NOT be claimable right now because available_at is in the future
-	_, ok, err = repo.ClaimNext(ctx)
+	_, ok, err = repo.ClaimNext(ctx, "worker-1", task.DefaultLeaseDuration)
 	if err != nil {
 		t.Fatalf("ClaimNext() error = %v", err)
 	}
@@ -543,7 +606,7 @@ func TestTaskRepository_DelayedRetries(t *testing.T) {
 	}
 
 	// Should now be claimed immediately!
-	claimedAfter, ok, err := repo.ClaimNext(ctx)
+	claimedAfter, ok, err := repo.ClaimNext(ctx, "worker-1", task.DefaultLeaseDuration)
 	if err != nil {
 		t.Fatalf("ClaimNext() error = %v", err)
 	}
@@ -580,8 +643,9 @@ func TestTaskRepository_ConcurrentWorkers(t *testing.T) {
 		go func(workerID int) {
 			defer wg.Done()
 
+			wName := fmt.Sprintf("worker-%d", workerID)
 			for {
-				tClaimed, ok, err := repo.ClaimNext(ctx)
+				tClaimed, ok, err := repo.ClaimNext(ctx, wName, task.DefaultLeaseDuration)
 				if err != nil {
 					t.Errorf("worker %d: ClaimNext() error: %v", workerID, err)
 					return
@@ -600,7 +664,7 @@ func TestTaskRepository_ConcurrentWorkers(t *testing.T) {
 				mu.Unlock()
 
 				// Complete task
-				if err := repo.Complete(ctx, tClaimed.ID); err != nil {
+				if err := repo.Complete(ctx, tClaimed.ID, wName, tClaimed.FencingToken); err != nil {
 					t.Errorf("worker %d: Complete(%s) error: %v", workerID, tClaimed.ID, err)
 				}
 			}
@@ -628,6 +692,245 @@ func TestTaskRepository_ConcurrentWorkers(t *testing.T) {
 		}
 		if taskRow.Attempts != 1 {
 			t.Errorf("task %s Attempts = %d, want 1", id, taskRow.Attempts)
+		}
+	}
+}
+
+func TestTaskRepository_ExpiredLease_ReclaimAndFencing(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	id := "test-expired-lease-001"
+	insertTestTask(t, db, id, "pending")
+
+	claimed1, ok, err := repo.ClaimNext(ctx, "worker-1", 60*time.Millisecond)
+	if err != nil || !ok {
+		t.Fatalf("ClaimNext() worker-1 error=%v ok=%v", err, ok)
+	}
+	if claimed1.FencingToken != 1 || claimed1.Attempts != 1 {
+		t.Fatalf("initial claim token=%d attempts=%d, want 1/1", claimed1.FencingToken, claimed1.Attempts)
+	}
+
+	// Before lease expires, another worker cannot reclaim it.
+	if _, ok, err := repo.ClaimNext(ctx, "worker-2", task.DefaultLeaseDuration); err != nil || ok {
+		t.Fatalf("expected no claim before lease expiry, got ok=%v err=%v", ok, err)
+	}
+
+	time.Sleep(90 * time.Millisecond)
+
+	// After lease expires, worker-2 safely reclaims it.
+	claimed2, ok, err := repo.ClaimNext(ctx, "worker-2", task.DefaultLeaseDuration)
+	if err != nil || !ok {
+		t.Fatalf("ClaimNext() worker-2 error=%v ok=%v", err, ok)
+	}
+	if claimed2.ID != id {
+		t.Fatalf("reclaimed ID = %q, want %q", claimed2.ID, id)
+	}
+	if claimed2.Attempts != 2 {
+		t.Errorf("reclaimed Attempts = %d, want 2", claimed2.Attempts)
+	}
+	if claimed2.FencingToken != 2 {
+		t.Errorf("reclaimed FencingToken = %d, want 2", claimed2.FencingToken)
+	}
+	if claimed2.WorkerID == nil || *claimed2.WorkerID != "worker-2" {
+		t.Errorf("reclaimed WorkerID = %v, want 'worker-2'", claimed2.WorkerID)
+	}
+
+	// Old worker attempts with stale fencing token must all be rejected.
+	if err := repo.Complete(ctx, id, "worker-1", claimed1.FencingToken); !errors.Is(err, task.ErrLeaseLost) {
+		t.Errorf("old worker Complete() err = %v, want ErrLeaseLost", err)
+	}
+	if err := repo.Fail(ctx, id, "worker-1", claimed1.FencingToken, "stale failure"); !errors.Is(err, task.ErrLeaseLost) {
+		t.Errorf("old worker Fail() err = %v, want ErrLeaseLost", err)
+	}
+	if err := repo.ScheduleRetry(ctx, id, "worker-1", claimed1.FencingToken, time.Now(), "stale retry"); !errors.Is(err, task.ErrLeaseLost) {
+		t.Errorf("old worker ScheduleRetry() err = %v, want ErrLeaseLost", err)
+	}
+	if err := repo.RenewLease(ctx, id, "worker-1", claimed1.FencingToken, task.DefaultLeaseDuration); !errors.Is(err, task.ErrLeaseLost) {
+		t.Errorf("old worker RenewLease() err = %v, want ErrLeaseLost", err)
+	}
+
+	// Current owner completes successfully.
+	if err := repo.Complete(ctx, id, "worker-2", claimed2.FencingToken); err != nil {
+		t.Fatalf("worker-2 Complete() error = %v", err)
+	}
+
+	got, err := repo.GetByID(ctx, id)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if got.Status != task.StatusCompleted {
+		t.Errorf("Status = %q, want completed", got.Status)
+	}
+	if got.FencingToken != 2 {
+		t.Errorf("FencingToken = %d, want 2", got.FencingToken)
+	}
+}
+
+func TestTaskRepository_RenewLease_DelayedHeartbeat(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	id := "test-renew-lease-001"
+	insertTestTask(t, db, id, "pending")
+
+	claimed, ok, err := repo.ClaimNext(ctx, "worker-1", 150*time.Millisecond)
+	if err != nil || !ok {
+		t.Fatalf("ClaimNext() error=%v ok=%v", err, ok)
+	}
+
+	// Delayed heartbeat arrives before lease expires and extends it.
+	time.Sleep(80 * time.Millisecond)
+	if err := repo.RenewLease(ctx, id, "worker-1", claimed.FencingToken, 150*time.Millisecond); err != nil {
+		t.Fatalf("RenewLease() error = %v", err)
+	}
+
+	// Past the original 150ms deadline, task is still leased so worker-2 cannot claim it.
+	time.Sleep(90 * time.Millisecond)
+	if _, ok, err := repo.ClaimNext(ctx, "worker-2", task.DefaultLeaseDuration); err != nil || ok {
+		t.Fatalf("expected task to remain leased after renewal, got ok=%v err=%v", ok, err)
+	}
+
+	// Once the renewed lease expires, RenewLease itself must reject stale renewal.
+	time.Sleep(120 * time.Millisecond)
+	if err := repo.RenewLease(ctx, id, "worker-1", claimed.FencingToken, 150*time.Millisecond); !errors.Is(err, task.ErrLeaseLost) {
+		t.Errorf("RenewLease() after expiry err = %v, want ErrLeaseLost", err)
+	}
+}
+
+func TestTaskRepository_ExpiredLease_MaxAttemptsExhausted(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	expiredID := "test-crash-exhausted-001"
+	freshID := "test-crash-fresh-002"
+	insertTestTask(t, db, expiredID, "pending")
+
+	for attempt := 1; attempt <= task.DefaultMaxAttempts; attempt++ {
+		wName := fmt.Sprintf("crashed-worker-%d", attempt)
+		claimed, ok, err := repo.ClaimNext(ctx, wName, 40*time.Millisecond)
+		if err != nil || !ok || claimed.ID != expiredID {
+			t.Fatalf("attempt %d: ClaimNext() ok=%v id=%q err=%v", attempt, ok, claimed.ID, err)
+		}
+		if claimed.Attempts != attempt {
+			t.Fatalf("attempt %d: Attempts = %d, want %d", attempt, claimed.Attempts, attempt)
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+
+	// Insert a fresh task as well; ClaimNext should mark the exhausted task failed and claim the fresh one.
+	insertTestTask(t, db, freshID, "pending")
+
+	claimedFresh, ok, err := repo.ClaimNext(ctx, "healthy-worker", task.DefaultLeaseDuration)
+	if err != nil {
+		t.Fatalf("ClaimNext() error = %v", err)
+	}
+	if !ok || claimedFresh.ID != freshID {
+		t.Fatalf("ClaimNext() got ok=%v id=%q, want %q", ok, claimedFresh.ID, freshID)
+	}
+
+	exhausted, err := repo.GetByID(ctx, expiredID)
+	if err != nil {
+		t.Fatalf("GetByID() error = %v", err)
+	}
+	if exhausted.Status != task.StatusFailed {
+		t.Errorf("exhausted Status = %q, want %q", exhausted.Status, task.StatusFailed)
+	}
+	if exhausted.Attempts != task.DefaultMaxAttempts {
+		t.Errorf("exhausted Attempts = %d, want %d", exhausted.Attempts, task.DefaultMaxAttempts)
+	}
+	if exhausted.WorkerID != nil || exhausted.LeaseExpiresAt != nil {
+		t.Errorf("expected cleared lease on failed task, got worker=%v lease=%v", exhausted.WorkerID, exhausted.LeaseExpiresAt)
+	}
+}
+
+func TestTaskRepository_ConcurrentRecovery(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	const numTasks = 15
+	const numWorkers = 6
+
+	taskIDs := make([]string, numTasks)
+	for i := 0; i < numTasks; i++ {
+		taskIDs[i] = fmt.Sprintf("test-concurrent-recovery-%03d", i)
+		insertTestTask(t, db, taskIDs[i], "pending")
+	}
+
+	// Simulate a worker claiming all tasks and crashing before completion.
+	for i := 0; i < numTasks; i++ {
+		_, ok, err := repo.ClaimNext(ctx, "crashed-worker", 200*time.Millisecond)
+		if err != nil || !ok {
+			t.Fatalf("initial claim %d failed: ok=%v err=%v", i, ok, err)
+		}
+	}
+
+	time.Sleep(250 * time.Millisecond)
+
+	var recoveredCount int64
+	var mu sync.Mutex
+	recoveredBy := make(map[string]string)
+	duplicateRecoveries := make([]string, 0)
+
+	var wg sync.WaitGroup
+	for wID := 1; wID <= numWorkers; wID++ {
+		wg.Add(1)
+		go func(workerNum int) {
+			defer wg.Done()
+			wName := fmt.Sprintf("recovery-worker-%d", workerNum)
+
+			for {
+				claimed, ok, err := repo.ClaimNext(ctx, wName, task.DefaultLeaseDuration)
+				if err != nil {
+					t.Errorf("%s: ClaimNext() error: %v", wName, err)
+					return
+				}
+				if !ok {
+					return
+				}
+
+				mu.Lock()
+				if prev, exists := recoveredBy[claimed.ID]; exists {
+					duplicateRecoveries = append(duplicateRecoveries, fmt.Sprintf("%s recovered by %s and %s", claimed.ID, prev, wName))
+				}
+				recoveredBy[claimed.ID] = wName
+				recoveredCount++
+				mu.Unlock()
+
+				if err := repo.Complete(ctx, claimed.ID, wName, claimed.FencingToken); err != nil {
+					t.Errorf("%s: Complete(%s) error: %v", wName, claimed.ID, err)
+				}
+			}
+		}(wID)
+	}
+
+	wg.Wait()
+
+	if len(duplicateRecoveries) > 0 {
+		t.Fatalf("detected duplicate concurrent recoveries: %v", duplicateRecoveries)
+	}
+	if int(recoveredCount) != numTasks {
+		t.Errorf("recoveredCount = %d, want %d", recoveredCount, numTasks)
+	}
+
+	for _, id := range taskIDs {
+		got, err := repo.GetByID(ctx, id)
+		if err != nil {
+			t.Errorf("GetByID(%s) error = %v", id, err)
+			continue
+		}
+		if got.Status != task.StatusCompleted {
+			t.Errorf("task %s Status = %q, want completed", id, got.Status)
+		}
+		if got.Attempts != 2 {
+			t.Errorf("task %s Attempts = %d, want 2", id, got.Attempts)
+		}
+		if got.FencingToken != 2 {
+			t.Errorf("task %s FencingToken = %d, want 2", id, got.FencingToken)
 		}
 	}
 }

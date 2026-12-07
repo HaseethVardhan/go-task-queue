@@ -2,8 +2,16 @@ package task
 
 import (
 	"encoding/json"
+	"errors"
 	"time"
 )
+
+const (
+	DefaultLeaseDuration     = 30 * time.Second
+	DefaultHeartbeatInterval = 10 * time.Second
+)
+
+var ErrLeaseLost = errors.New("task lease lost")
 
 type Status = string
 
@@ -16,12 +24,15 @@ const (
 )
 
 type Task struct {
-	ID            string          `json:"id"`
-	Type          string          `json:"type"`
-	Payload       json.RawMessage `json:"payload"`
-	Status        Status          `json:"status"`
-	Attempts      int             `json:"attempts"`
-	AvailableAt   time.Time       `json:"available_at"`
-	LastError     *string         `json:"last_error,omitempty"`
-	LastAttemptAt *time.Time      `json:"last_attempt_at,omitempty"`
+	ID             string          `json:"id"`
+	Type           string          `json:"type"`
+	Payload        json.RawMessage `json:"payload"`
+	Status         Status          `json:"status"`
+	Attempts       int             `json:"attempts"`
+	AvailableAt    time.Time       `json:"available_at"`
+	LastError      *string         `json:"last_error,omitempty"`
+	LastAttemptAt  *time.Time      `json:"last_attempt_at,omitempty"`
+	WorkerID       *string         `json:"worker_id,omitempty"`
+	LeaseExpiresAt *time.Time      `json:"lease_expires_at,omitempty"`
+	FencingToken   int64           `json:"fencing_token,omitempty"`
 }

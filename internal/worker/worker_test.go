@@ -3,8 +3,10 @@ package worker
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -24,14 +26,28 @@ type mockTaskRepository struct {
 	completed   []string
 	failed      []string
 	retried     []retryCall
+	renewCalls  int
 	claimErr    error
 	completeErr error
 	failErr     error
 	retryErr    error
+	renewErr    error
+	renewHook   func(ctx context.Context, id, workerID string, fencingToken int64, leaseDuration time.Duration) error
+}
+
+func (m *mockTaskRepository) findTaskLocked(id string) int {
+	for i := range m.tasks {
+		if m.tasks[i].ID == id {
+			return i
+		}
+	}
+	return -1
 }
 
 func (m *mockTaskRepository) ClaimNext(
 	ctx context.Context,
+	workerID string,
+	leaseDuration time.Duration,
 ) (task.Task, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return task.Task{}, false, err
@@ -44,31 +60,136 @@ func (m *mockTaskRepository) ClaimNext(
 		return task.Task{}, false, m.claimErr
 	}
 
-	if len(m.tasks) == 0 {
-		return task.Task{}, false, nil
+	now := time.Now()
+	if leaseDuration <= 0 {
+		leaseDuration = task.DefaultLeaseDuration
 	}
 
-	t := m.tasks[0]
-	m.tasks = m.tasks[1:]
+	// Fail expired processing tasks that already exhausted max attempts.
+	for i := range m.tasks {
+		t := &m.tasks[i]
+		if t.Status == task.StatusProcessing &&
+			t.LeaseExpiresAt != nil &&
+			!t.LeaseExpiresAt.After(now) &&
+			t.Attempts >= task.DefaultMaxAttempts {
+			t.Status = task.StatusFailed
+			t.WorkerID = nil
+			t.LeaseExpiresAt = nil
+			msg := "max attempts exhausted: lease expired"
+			if t.LastError == nil {
+				t.LastError = &msg
+			}
+			m.failed = append(m.failed, t.ID)
+		}
+	}
 
-	// Simulate claiming: increment attempts and set LastAttemptAt
-	t.Attempts++
+	for i := range m.tasks {
+		t := &m.tasks[i]
+		isReadyPending := (t.Status == "" || t.Status == task.StatusPending || t.Status == task.StatusRetryWait) &&
+			(t.AvailableAt.IsZero() || !t.AvailableAt.After(now))
+		isExpiredLease := t.Status == task.StatusProcessing &&
+			t.LeaseExpiresAt != nil &&
+			!t.LeaseExpiresAt.After(now) &&
+			t.Attempts < task.DefaultMaxAttempts
+
+		if !isReadyPending && !isExpiredLease {
+			continue
+		}
+
+		t.Attempts++
+		t.LastAttemptAt = &now
+		t.Status = task.StatusProcessing
+		wid := workerID
+		t.WorkerID = &wid
+		exp := now.Add(leaseDuration)
+		t.LeaseExpiresAt = &exp
+		t.FencingToken++
+
+		return *t, true, nil
+	}
+
+	return task.Task{}, false, nil
+}
+
+func (m *mockTaskRepository) RenewLease(
+	ctx context.Context,
+	id string,
+	workerID string,
+	fencingToken int64,
+	leaseDuration time.Duration,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	m.mu.Lock()
+	hook := m.renewHook
+	m.renewCalls++
+	if m.renewErr != nil {
+		err := m.renewErr
+		m.mu.Unlock()
+		return err
+	}
+	m.mu.Unlock()
+
+	if hook != nil {
+		if err := hook(ctx, id, workerID, fencingToken, leaseDuration); err != nil {
+			return err
+		}
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	idx := m.findTaskLocked(id)
+	if idx == -1 {
+		return nil
+	}
+
 	now := time.Now()
-	t.LastAttemptAt = &now
-	t.Status = task.StatusProcessing
+	t := &m.tasks[idx]
+	if t.Status != task.StatusProcessing ||
+		t.WorkerID == nil ||
+		*t.WorkerID != workerID ||
+		t.FencingToken != fencingToken ||
+		t.LeaseExpiresAt == nil ||
+		!t.LeaseExpiresAt.After(now) {
+		return fmt.Errorf("renew lease for task %q: %w", id, task.ErrLeaseLost)
+	}
 
-	return t, true, nil
+	if leaseDuration <= 0 {
+		leaseDuration = task.DefaultLeaseDuration
+	}
+	exp := now.Add(leaseDuration)
+	t.LeaseExpiresAt = &exp
+	return nil
 }
 
 func (m *mockTaskRepository) Complete(
 	ctx context.Context,
 	id string,
+	workerID string,
+	fencingToken int64,
 ) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
 	if m.completeErr != nil {
 		return m.completeErr
+	}
+
+	if idx := m.findTaskLocked(id); idx != -1 {
+		t := &m.tasks[idx]
+		if t.Status != task.StatusProcessing ||
+			t.WorkerID == nil ||
+			*t.WorkerID != workerID ||
+			t.FencingToken != fencingToken {
+			return fmt.Errorf("complete task %q: %w", id, task.ErrLeaseLost)
+		}
+		t.Status = task.StatusCompleted
+		t.LastError = nil
+		t.WorkerID = nil
+		t.LeaseExpiresAt = nil
 	}
 
 	m.completed = append(m.completed, id)
@@ -78,6 +199,8 @@ func (m *mockTaskRepository) Complete(
 func (m *mockTaskRepository) Fail(
 	ctx context.Context,
 	id string,
+	workerID string,
+	fencingToken int64,
 	lastError ...string,
 ) error {
 	m.mu.Lock()
@@ -87,6 +210,23 @@ func (m *mockTaskRepository) Fail(
 		return m.failErr
 	}
 
+	if idx := m.findTaskLocked(id); idx != -1 {
+		t := &m.tasks[idx]
+		if t.Status != task.StatusProcessing ||
+			t.WorkerID == nil ||
+			*t.WorkerID != workerID ||
+			t.FencingToken != fencingToken {
+			return fmt.Errorf("fail task %q: %w", id, task.ErrLeaseLost)
+		}
+		t.Status = task.StatusFailed
+		t.WorkerID = nil
+		t.LeaseExpiresAt = nil
+		if len(lastError) > 0 && lastError[0] != "" {
+			msg := lastError[0]
+			t.LastError = &msg
+		}
+	}
+
 	m.failed = append(m.failed, id)
 	return nil
 }
@@ -94,6 +234,8 @@ func (m *mockTaskRepository) Fail(
 func (m *mockTaskRepository) ScheduleRetry(
 	ctx context.Context,
 	id string,
+	workerID string,
+	fencingToken int64,
 	availableAt time.Time,
 	lastError string,
 ) error {
@@ -104,12 +246,48 @@ func (m *mockTaskRepository) ScheduleRetry(
 		return m.retryErr
 	}
 
+	if idx := m.findTaskLocked(id); idx != -1 {
+		t := &m.tasks[idx]
+		if t.Status != task.StatusProcessing ||
+			t.WorkerID == nil ||
+			*t.WorkerID != workerID ||
+			t.FencingToken != fencingToken {
+			return fmt.Errorf("schedule retry task %q: %w", id, task.ErrLeaseLost)
+		}
+		t.Status = task.StatusRetryWait
+		t.AvailableAt = availableAt
+		t.WorkerID = nil
+		t.LeaseExpiresAt = nil
+		if lastError != "" {
+			msg := lastError
+			t.LastError = &msg
+		}
+	}
+
 	m.retried = append(m.retried, retryCall{
 		ID:          id,
 		AvailableAt: availableAt,
 		LastError:   lastError,
 	})
 	return nil
+}
+
+func (m *mockTaskRepository) renewCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return m.renewCalls
+}
+
+func (m *mockTaskRepository) taskByID(id string) (task.Task, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	idx := m.findTaskLocked(id)
+	if idx == -1 {
+		return task.Task{}, false
+	}
+	return m.tasks[idx], true
 }
 
 func (m *mockTaskRepository) completedIDs() []string {
@@ -572,7 +750,11 @@ func TestWorker_Start_DoesNotSleepOnScheduledRetries(t *testing.T) {
 		return nil
 	})
 
-	go w.Start(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Start(ctx)
+	}()
 
 	select {
 	case <-secondTaskExecuted:
@@ -581,10 +763,371 @@ func TestWorker_Start_DoesNotSleepOnScheduledRetries(t *testing.T) {
 		t.Fatal("worker did not execute second task in time; worker might be sleeping on retry")
 	}
 
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not shut down in time")
+	}
+
 	if len(repo.retriedCalls()) != 1 || repo.retriedCalls()[0].ID != "task-retry" {
 		t.Errorf("retried calls = %v, want ['task-retry']", repo.retriedCalls())
 	}
 	if len(repo.completedIDs()) != 1 || repo.completedIDs()[0] != "task-complete" {
 		t.Errorf("completed IDs = %v, want ['task-complete']", repo.completedIDs())
+	}
+}
+
+func TestWorker_Heartbeat_RenewsLeaseForLongRunningTask(t *testing.T) {
+	repo := &mockTaskRepository{
+		tasks: []task.Task{
+			{ID: "task-hb-001", Type: "long.job"},
+		},
+	}
+
+	w, registry := newTestWorker(t, repo)
+	w.WithWorkerID("worker-hb").WithLeaseConfig(90*time.Millisecond, 25*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	_ = registry.Register("long.job", func(ctx context.Context, got task.Task) error {
+		defer cancel()
+		timer := time.NewTimer(160 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Start(ctx)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not finish long task in time")
+	}
+
+	if got := repo.renewCount(); got < 2 {
+		t.Errorf("expected at least 2 heartbeat renewals, got %d", got)
+	}
+	if got := repo.completedIDs(); !reflect.DeepEqual(got, []string{"task-hb-001"}) {
+		t.Errorf("completed IDs = %v, want ['task-hb-001']", got)
+	}
+}
+
+func TestWorker_DelayedHeartbeat_WithinLeaseAndExpired(t *testing.T) {
+	t.Run("delayed heartbeat before lease expiry keeps lease alive", func(t *testing.T) {
+		var delayedOnce atomic.Bool
+		repo := &mockTaskRepository{
+			tasks: []task.Task{
+				{ID: "task-delay-ok", Type: "slow.job"},
+			},
+			renewHook: func(ctx context.Context, id, workerID string, fencingToken int64, leaseDuration time.Duration) error {
+				if delayedOnce.CompareAndSwap(false, true) {
+					time.Sleep(40 * time.Millisecond)
+				}
+				return nil
+			},
+		}
+
+		w, registry := newTestWorker(t, repo)
+		w.WithWorkerID("worker-delay").WithLeaseConfig(200*time.Millisecond, 30*time.Millisecond)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		_ = registry.Register("slow.job", func(ctx context.Context, got task.Task) error {
+			defer cancel()
+			time.Sleep(220 * time.Millisecond)
+			return ctx.Err()
+		})
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			w.Start(ctx)
+		}()
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("worker did not finish in time")
+		}
+
+		if got := repo.completedIDs(); !reflect.DeepEqual(got, []string{"task-delay-ok"}) {
+			t.Errorf("completed IDs = %v, want ['task-delay-ok']", got)
+		}
+	})
+
+	t.Run("expired lease on heartbeat cancels task context and skips finalization", func(t *testing.T) {
+		repo := &mockTaskRepository{
+			renewErr: task.ErrLeaseLost,
+		}
+
+		w, registry := newTestWorker(t, repo)
+		w.WithWorkerID("worker-expired").WithLeaseConfig(60*time.Millisecond, 20*time.Millisecond)
+
+		var cancelledByLeaseLoss atomic.Bool
+		_ = registry.Register("slow.job", func(ctx context.Context, got task.Task) error {
+			select {
+			case <-ctx.Done():
+				cancelledByLeaseLoss.Store(true)
+				return ctx.Err()
+			case <-time.After(time.Second):
+				return nil
+			}
+		})
+
+		wid := "worker-expired"
+		exp := time.Now().Add(60 * time.Millisecond)
+		w.processTask(context.Background(), task.Task{
+			ID:             "task-lease-lost",
+			Type:           "slow.job",
+			Status:         task.StatusProcessing,
+			Attempts:       1,
+			WorkerID:       &wid,
+			LeaseExpiresAt: &exp,
+			FencingToken:   1,
+		})
+
+		if !cancelledByLeaseLoss.Load() {
+			t.Fatal("expected handler context to be cancelled when heartbeat detected lease loss")
+		}
+		if got := repo.completedIDs(); len(got) != 0 {
+			t.Errorf("expected no completed calls after lease loss, got %v", got)
+		}
+		if got := repo.failedIDs(); len(got) != 0 {
+			t.Errorf("expected no fail calls after lease loss, got %v", got)
+		}
+	})
+}
+
+func TestWorker_CrashRecovery_AndOldWorkerCompletionRejected(t *testing.T) {
+	repo := &mockTaskRepository{
+		tasks: []task.Task{
+			{ID: "task-recover-001", Type: "email"},
+		},
+	}
+
+	claimed, ok, err := repo.ClaimNext(context.Background(), "worker-crashed", 50*time.Millisecond)
+	if err != nil || !ok {
+		t.Fatalf("ClaimNext() error=%v ok=%v", err, ok)
+	}
+
+	wOld, regOld := newTestWorker(t, repo)
+	wOld.WithWorkerID("worker-crashed").WithLeaseConfig(50*time.Millisecond, 10*time.Second)
+
+	oldStarted := make(chan struct{})
+	oldRelease := make(chan struct{})
+	_ = regOld.Register("email", func(ctx context.Context, got task.Task) error {
+		close(oldStarted)
+		<-oldRelease
+		return nil
+	})
+
+	oldDone := make(chan struct{})
+	go func() {
+		defer close(oldDone)
+		wOld.processTask(context.Background(), claimed)
+	}()
+
+	<-oldStarted
+	time.Sleep(80 * time.Millisecond) // Let worker-crashed's lease expire.
+
+	// Recovery worker claims and completes the expired task.
+	wNew, regNew := newTestWorker(t, repo)
+	wNew.WithWorkerID("worker-recovery").WithLeaseConfig(time.Second, 200*time.Millisecond)
+
+	ctxNew, cancelNew := context.WithCancel(context.Background())
+	defer cancelNew()
+
+	var recoveryAttempts int
+	var recoveryToken int64
+	_ = regNew.Register("email", func(ctx context.Context, got task.Task) error {
+		recoveryAttempts = got.Attempts
+		recoveryToken = got.FencingToken
+		cancelNew()
+		return nil
+	})
+
+	newDone := make(chan struct{})
+	go func() {
+		defer close(newDone)
+		wNew.Start(ctxNew)
+	}()
+
+	select {
+	case <-newDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery worker did not complete task in time")
+	}
+
+	// Unblock old worker; its completion attempt with stale token=1 must be rejected.
+	close(oldRelease)
+	<-oldDone
+
+	if recoveryAttempts != 2 {
+		t.Errorf("recoveryAttempts = %d, want 2", recoveryAttempts)
+	}
+	if recoveryToken != 2 {
+		t.Errorf("recoveryToken = %d, want 2", recoveryToken)
+	}
+	if got := repo.completedIDs(); !reflect.DeepEqual(got, []string{"task-recover-001"}) {
+		t.Errorf("completed IDs = %v, want single completion ['task-recover-001']", got)
+	}
+	stored, found := repo.taskByID("task-recover-001")
+	if !found || stored.Status != task.StatusCompleted || stored.FencingToken != 2 {
+		t.Errorf("stored task = %+v, want completed with fencing_token=2", stored)
+	}
+}
+
+func TestWorker_ConcurrentRecovery_OnlyOneWorkerRecovers(t *testing.T) {
+	const numTasks = 6
+	const numRecoveryWorkers = 4
+
+	repo := &mockTaskRepository{}
+	for i := 0; i < numTasks; i++ {
+		repo.tasks = append(repo.tasks, task.Task{
+			ID:   fmt.Sprintf("task-conc-rec-%02d", i),
+			Type: "work",
+		})
+	}
+
+	// Simulate crashed worker claiming all tasks with a short lease.
+	for i := 0; i < numTasks; i++ {
+		if _, ok, err := repo.ClaimNext(context.Background(), "crashed-worker", 40*time.Millisecond); err != nil || !ok {
+			t.Fatalf("initial claim %d failed: ok=%v err=%v", i, ok, err)
+		}
+	}
+
+	time.Sleep(70 * time.Millisecond)
+
+	var execMu sync.Mutex
+	execCount := make(map[string]int)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	for i := 1; i <= numRecoveryWorkers; i++ {
+		reg := handler.NewRegistry()
+		_ = reg.Register("work", func(ctx context.Context, got task.Task) error {
+			execMu.Lock()
+			execCount[got.ID]++
+			execMu.Unlock()
+			return nil
+		})
+
+		w := New(i, repo, reg).
+			WithWorkerID(fmt.Sprintf("recovery-%d", i)).
+			WithLeaseConfig(time.Second, 200*time.Millisecond)
+
+		wg.Add(1)
+		go func(worker *Worker) {
+			defer wg.Done()
+			worker.Start(ctx)
+		}(w)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for len(repo.completedIDs()) < numTasks {
+		if time.Now().After(deadline) {
+			cancel()
+			wg.Wait()
+			t.Fatalf("concurrent recovery did not complete all %d tasks in time (completed=%d)", numTasks, len(repo.completedIDs()))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("concurrent recovery workers did not shut down in time")
+	}
+
+	for i := 0; i < numTasks; i++ {
+		id := fmt.Sprintf("task-conc-rec-%02d", i)
+		if execCount[id] != 1 {
+			t.Errorf("task %s executed %d times during recovery, want 1", id, execCount[id])
+		}
+		stored, _ := repo.taskByID(id)
+		if stored.Status != task.StatusCompleted {
+			t.Errorf("task %s status = %q, want completed", id, stored.Status)
+		}
+		if stored.Attempts != 2 || stored.FencingToken != 2 {
+			t.Errorf("task %s attempts=%d token=%d, want 2/2", id, stored.Attempts, stored.FencingToken)
+		}
+	}
+}
+
+func TestWorker_CrashRecovery_ExhaustsMaxAttempts(t *testing.T) {
+	pastExpiry := time.Now().Add(-10 * time.Millisecond)
+	oldWorker := "crashed-worker-5"
+	repo := &mockTaskRepository{
+		tasks: []task.Task{
+			{
+				ID:             "task-exhausted-crash",
+				Type:           "work",
+				Status:         task.StatusProcessing,
+				Attempts:       task.DefaultMaxAttempts,
+				WorkerID:       &oldWorker,
+				LeaseExpiresAt: &pastExpiry,
+				FencingToken:   5,
+			},
+			{
+				ID:   "task-next-healthy",
+				Type: "work",
+			},
+		},
+	}
+
+	w, registry := newTestWorker(t, repo)
+	w.WithWorkerID("healthy-worker").WithLeaseConfig(time.Second, 200*time.Millisecond)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var executed []string
+	_ = registry.Register("work", func(ctx context.Context, got task.Task) error {
+		executed = append(executed, got.ID)
+		cancel()
+		return nil
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Start(ctx)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not finish in time")
+	}
+
+	if !reflect.DeepEqual(executed, []string{"task-next-healthy"}) {
+		t.Errorf("executed = %v, want only ['task-next-healthy']", executed)
+	}
+	exhausted, _ := repo.taskByID("task-exhausted-crash")
+	if exhausted.Status != task.StatusFailed {
+		t.Errorf("exhausted task status = %q, want %q", exhausted.Status, task.StatusFailed)
+	}
+	if got := repo.failedIDs(); !reflect.DeepEqual(got, []string{"task-exhausted-crash"}) {
+		t.Errorf("failed IDs = %v, want ['task-exhausted-crash']", got)
 	}
 }
