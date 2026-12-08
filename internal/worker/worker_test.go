@@ -171,6 +171,10 @@ func (m *mockTaskRepository) Complete(
 	workerID string,
 	fencingToken int64,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -203,6 +207,10 @@ func (m *mockTaskRepository) Fail(
 	fencingToken int64,
 	lastError ...string,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -239,6 +247,10 @@ func (m *mockTaskRepository) ScheduleRetry(
 	availableAt time.Time,
 	lastError string,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1129,5 +1141,224 @@ func TestWorker_CrashRecovery_ExhaustsMaxAttempts(t *testing.T) {
 	}
 	if got := repo.failedIDs(); !reflect.DeepEqual(got, []string{"task-exhausted-crash"}) {
 		t.Errorf("failed IDs = %v, want ['task-exhausted-crash']", got)
+	}
+}
+
+func TestWorker_GracefulShutdown_CompletesInFlightAndStopsClaiming(t *testing.T) {
+	repo := &mockTaskRepository{
+		tasks: []task.Task{
+			{ID: "task-inflight", Type: "work"},
+			{ID: "task-queued", Type: "work"},
+		},
+	}
+
+	w, registry := newTestWorker(t, repo)
+	w.WithWorkerID("worker-graceful").
+		WithLeaseConfig(200*time.Millisecond, 25*time.Millisecond).
+		WithShutdownTimeout(500 * time.Millisecond)
+
+	started := make(chan struct{})
+	var executed []string
+	var execMu sync.Mutex
+
+	_ = registry.Register("work", func(ctx context.Context, got task.Task) error {
+		execMu.Lock()
+		executed = append(executed, got.ID)
+		execMu.Unlock()
+
+		close(started)
+		// Keep running past shutdown signal, long enough for heartbeats during drain.
+		timer := time.NewTimer(80 * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-timer.C:
+			return nil
+		}
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Start(ctx)
+	}()
+
+	<-started
+	renewsBeforeShutdown := repo.renewCount()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not finish graceful shutdown in time")
+	}
+
+	execMu.Lock()
+	gotExecuted := append([]string(nil), executed...)
+	execMu.Unlock()
+
+	if !reflect.DeepEqual(gotExecuted, []string{"task-inflight"}) {
+		t.Errorf("executed = %v, want only ['task-inflight']", gotExecuted)
+	}
+	if repo.renewCount() <= renewsBeforeShutdown {
+		t.Errorf("expected heartbeat renewals to continue during graceful shutdown (before=%d, after=%d)", renewsBeforeShutdown, repo.renewCount())
+	}
+	if got := repo.completedIDs(); !reflect.DeepEqual(got, []string{"task-inflight"}) {
+		t.Errorf("completed IDs = %v, want ['task-inflight']", got)
+	}
+	queued, _ := repo.taskByID("task-queued")
+	if queued.Status != "" && queued.Status != task.StatusPending {
+		t.Errorf("queued task status = %q, want pending/unclaimed", queued.Status)
+	}
+}
+
+func TestWorker_GracefulShutdown_TimeoutCancelsTaskAndPreservesLeaseForRecovery(t *testing.T) {
+	repo := &mockTaskRepository{
+		tasks: []task.Task{
+			{ID: "task-slow-shutdown", Type: "slow.work"},
+		},
+	}
+
+	w, registry := newTestWorker(t, repo)
+	w.WithWorkerID("worker-slow").
+		WithLeaseConfig(180*time.Millisecond, 25*time.Millisecond).
+		WithShutdownTimeout(70 * time.Millisecond)
+
+	started := make(chan struct{})
+	var taskCancelled atomic.Bool
+
+	_ = registry.Register("slow.work", func(ctx context.Context, got task.Task) error {
+		close(started)
+		<-ctx.Done()
+		taskCancelled.Store(true)
+		return ctx.Err()
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Start(ctx)
+	}()
+
+	<-started
+	shutdownAt := time.Now()
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("worker did not exit after shutdown timeout")
+	}
+
+	elapsed := time.Since(shutdownAt)
+	if elapsed < 50*time.Millisecond {
+		t.Errorf("worker exited too early (%v); should have waited for shutdown timeout", elapsed)
+	}
+	if !taskCancelled.Load() {
+		t.Fatal("expected task context to be cancelled when shutdown timeout expired")
+	}
+	if got := repo.completedIDs(); len(got) != 0 {
+		t.Errorf("expected no completed tasks on shutdown timeout, got %v", got)
+	}
+	if got := repo.failedIDs(); len(got) != 0 {
+		t.Errorf("expected no failed tasks on shutdown timeout, got %v", got)
+	}
+	if got := repo.retriedCalls(); len(got) != 0 {
+		t.Errorf("expected no scheduled retries on shutdown timeout, got %v", got)
+	}
+
+	stored, found := repo.taskByID("task-slow-shutdown")
+	if !found {
+		t.Fatal("task not found in repo")
+	}
+	if stored.Status != task.StatusProcessing || stored.WorkerID == nil || *stored.WorkerID != "worker-slow" || stored.LeaseExpiresAt == nil {
+		t.Fatalf("expected task to remain in processing with lease intact, got %+v", stored)
+	}
+
+	// Wait for lease to expire and verify a recovery worker can reclaim and complete it.
+	time.Sleep(150 * time.Millisecond)
+
+	wRec, regRec := newTestWorker(t, repo)
+	wRec.WithWorkerID("worker-recovery").WithLeaseConfig(time.Second, 200*time.Millisecond)
+	recCtx, recCancel := context.WithCancel(context.Background())
+	defer recCancel()
+
+	_ = regRec.Register("slow.work", func(ctx context.Context, got task.Task) error {
+		recCancel()
+		return nil
+	})
+
+	recDone := make(chan struct{})
+	go func() {
+		defer close(recDone)
+		wRec.Start(recCtx)
+	}()
+
+	select {
+	case <-recDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery worker did not complete recovered task in time")
+	}
+
+	if got := repo.completedIDs(); !reflect.DeepEqual(got, []string{"task-slow-shutdown"}) {
+		t.Errorf("completed IDs after recovery = %v, want ['task-slow-shutdown']", got)
+	}
+}
+
+func TestWorker_GracefulShutdown_NonCooperativeHandlerExitsAfterGracePeriod(t *testing.T) {
+	repo := &mockTaskRepository{
+		tasks: []task.Task{
+			{ID: "task-stuck", Type: "stuck.work"},
+		},
+	}
+
+	w, registry := newTestWorker(t, repo)
+	w.WithWorkerID("worker-stuck").
+		WithLeaseConfig(time.Second, 200*time.Millisecond).
+		WithShutdownTimeout(40 * time.Millisecond)
+
+	started := make(chan struct{})
+	unblock := make(chan struct{})
+	t.Cleanup(func() {
+		close(unblock)
+	})
+
+	_ = registry.Register("stuck.work", func(ctx context.Context, got task.Task) error {
+		close(started)
+		<-unblock // Ignores ctx.Done()
+		return nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Start(ctx)
+	}()
+
+	<-started
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(1 * time.Second):
+		t.Fatal("worker hung waiting for non-cooperative handler after shutdown timeout")
+	}
+
+	stored, _ := repo.taskByID("task-stuck")
+	if stored.Status != task.StatusProcessing {
+		t.Errorf("task status = %q, want %q (lease preserved for recovery)", stored.Status, task.StatusProcessing)
+	}
+	if got := repo.completedIDs(); len(got) != 0 {
+		t.Errorf("expected no completions for timed-out task, got %v", got)
 	}
 }

@@ -142,3 +142,44 @@ func TestSubmitTask_IdempotencyResponses(t *testing.T) {
 		}
 	})
 }
+
+func TestHandler_BeginShutdown_RejectsNewTasksAndAllowsReads(t *testing.T) {
+	submitCalled := false
+	h := NewHandler(&mockSubmitter{
+		submitFunc: func(ctx context.Context, tk task.Task) (task.Task, bool, error) {
+			submitCalled = true
+			return tk, true, nil
+		},
+	}, &mockGetter{})
+
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	h.BeginShutdown()
+
+	postReq := httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewBufferString(`{"type":"email.send","payload":{}}`))
+	postReq.Header.Set("Idempotency-Key", "req-shutdown-1")
+	postRec := httptest.NewRecorder()
+	mux.ServeHTTP(postRec, postReq)
+
+	if postRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /tasks status = %d, want %d", postRec.Code, http.StatusServiceUnavailable)
+	}
+	if submitCalled {
+		t.Fatal("expected Submit not to be called during shutdown")
+	}
+
+	getReq := httptest.NewRequest(http.MethodGet, "/tasks/task-123", nil)
+	getRec := httptest.NewRecorder()
+	mux.ServeHTTP(getRec, getReq)
+	if getRec.Code != http.StatusNotFound {
+		t.Fatalf("GET /tasks/{id} status = %d, want %d", getRec.Code, http.StatusNotFound)
+	}
+
+	healthReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	healthRec := httptest.NewRecorder()
+	mux.ServeHTTP(healthRec, healthReq)
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("GET /health status = %d, want %d", healthRec.Code, http.StatusOK)
+	}
+}

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/HaseethVardhan/go-task-queue/internal/service"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
@@ -24,8 +25,9 @@ type TaskGetter interface {
 }
 
 type Handler struct {
-	taskService TaskSubmitter
-	taskGetter  TaskGetter
+	taskService  TaskSubmitter
+	taskGetter   TaskGetter
+	shuttingDown atomic.Bool
 }
 
 func NewHandler(taskService TaskSubmitter, taskGetter TaskGetter) *Handler {
@@ -41,6 +43,10 @@ func NewHandler(taskService TaskSubmitter, taskGetter TaskGetter) *Handler {
 		taskService: taskService,
 		taskGetter:  taskGetter,
 	}
+}
+
+func (h *Handler) BeginShutdown() {
+	h.shuttingDown.Store(true)
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
@@ -66,6 +72,11 @@ type submitTaskResponse struct {
 }
 
 func (h *Handler) submitTask(w http.ResponseWriter, r *http.Request) {
+	if h.shuttingDown.Load() {
+		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+
 	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	if idempotencyKey == "" {
 		http.Error(w, "Idempotency-Key header is required", http.StatusBadRequest)

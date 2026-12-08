@@ -21,6 +21,12 @@ type TaskRepository interface {
 	ScheduleRetry(ctx context.Context, id string, workerID string, fencingToken int64, availableAt time.Time, lastError string) error
 }
 
+const (
+	DefaultShutdownTimeout = 15 * time.Second
+	defaultFinalizeTimeout = 5 * time.Second
+	defaultForceExitGrace  = 250 * time.Millisecond
+)
+
 type Worker struct {
 	ID                int
 	WorkerID          string
@@ -29,6 +35,7 @@ type Worker struct {
 	RetryPolicy       task.RetryPolicy
 	LeaseDuration     time.Duration
 	HeartbeatInterval time.Duration
+	ShutdownTimeout   time.Duration
 }
 
 func New(id int, repo TaskRepository, registry *handler.Registry) *Worker {
@@ -47,6 +54,7 @@ func New(id int, repo TaskRepository, registry *handler.Registry) *Worker {
 		RetryPolicy:       task.DefaultRetryPolicy,
 		LeaseDuration:     task.DefaultLeaseDuration,
 		HeartbeatInterval: task.DefaultHeartbeatInterval,
+		ShutdownTimeout:   DefaultShutdownTimeout,
 	}
 }
 
@@ -63,6 +71,11 @@ func (w *Worker) WithWorkerID(workerID string) *Worker {
 func (w *Worker) WithLeaseConfig(leaseDuration, heartbeatInterval time.Duration) *Worker {
 	w.LeaseDuration = leaseDuration
 	w.HeartbeatInterval = heartbeatInterval
+	return w
+}
+
+func (w *Worker) WithShutdownTimeout(timeout time.Duration) *Worker {
+	w.ShutdownTimeout = timeout
 	return w
 }
 
@@ -85,6 +98,13 @@ func (w *Worker) heartbeatInterval() time.Duration {
 		return w.HeartbeatInterval
 	}
 	return task.DefaultHeartbeatInterval
+}
+
+func (w *Worker) shutdownTimeout() time.Duration {
+	if w.ShutdownTimeout > 0 {
+		return w.ShutdownTimeout
+	}
+	return DefaultShutdownTimeout
 }
 
 func generateWorkerID(id int) string {
@@ -145,16 +165,18 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 	h, err := w.Registry.Get(t.Type)
 	if err != nil {
 		fmt.Printf("Worker %d: cannot execute task %s: %v\n", w.ID, t.ID, err)
-		if failErr := w.Repo.Fail(ctx, t.ID, workerID, fencingToken, err.Error()); failErr != nil {
+		finalizeCtx, cancelFinalize := context.WithTimeout(context.Background(), defaultFinalizeTimeout)
+		defer cancelFinalize()
+		if failErr := w.Repo.Fail(finalizeCtx, t.ID, workerID, fencingToken, err.Error()); failErr != nil {
 			fmt.Printf("Worker %d: failing task %s failed: %v\n", w.ID, t.ID, failErr)
 		}
 		return
 	}
 
-	taskCtx, cancelTask := context.WithCancel(ctx)
+	taskCtx, cancelTask := context.WithCancel(context.Background())
 	defer cancelTask()
 
-	hbCtx, stopHB := context.WithCancel(ctx)
+	hbCtx, stopHB := context.WithCancel(context.Background())
 	hbDone := make(chan struct{})
 	var leaseLost atomic.Bool
 
@@ -163,23 +185,60 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 		w.runHeartbeat(hbCtx, t.ID, workerID, fencingToken, cancelTask, &leaseLost)
 	}()
 
-	err = h(taskCtx, t)
+	resCh := make(chan error, 1)
+	go func() {
+		resCh <- h(taskCtx, t)
+	}()
+
+	var handlerErr error
+	var shutdownTimedOut bool
+
+	select {
+	case handlerErr = <-resCh:
+	case <-ctx.Done():
+		timer := time.NewTimer(w.shutdownTimeout())
+		select {
+		case handlerErr = <-resCh:
+			timer.Stop()
+		case <-timer.C:
+			shutdownTimedOut = true
+			cancelTask()
+			stopHB()
+			<-hbDone
+
+			grace := time.NewTimer(defaultForceExitGrace)
+			select {
+			case <-resCh:
+				grace.Stop()
+			case <-grace.C:
+				fmt.Printf("Worker %d: task %s did not exit within cancellation grace period\n", w.ID, t.ID)
+			}
+		}
+	}
 
 	stopHB()
 	<-hbDone
+
+	if shutdownTimedOut {
+		fmt.Printf("Worker %d: shutdown timeout exceeded for task %s (token=%d), leaving lease for recovery\n", w.ID, t.ID, fencingToken)
+		return
+	}
 
 	if leaseLost.Load() {
 		fmt.Printf("Worker %d: lost lease for task %s (token=%d), skipping finalization\n", w.ID, t.ID, fencingToken)
 		return
 	}
 
-	if err != nil {
-		fmt.Printf("Worker %d: task %s failed: %v\n", w.ID, t.ID, err)
-		w.handleTaskError(ctx, t, workerID, fencingToken, err)
+	finalizeCtx, cancelFinalize := context.WithTimeout(context.Background(), defaultFinalizeTimeout)
+	defer cancelFinalize()
+
+	if handlerErr != nil {
+		fmt.Printf("Worker %d: task %s failed: %v\n", w.ID, t.ID, handlerErr)
+		w.handleTaskError(finalizeCtx, t, workerID, fencingToken, handlerErr)
 		return
 	}
 
-	if err := w.Repo.Complete(ctx, t.ID, workerID, fencingToken); err != nil {
+	if err := w.Repo.Complete(finalizeCtx, t.ID, workerID, fencingToken); err != nil {
 		fmt.Printf("Worker %d: completing task %s failed: %v\n", w.ID, t.ID, err)
 		return
 	}
