@@ -1362,3 +1362,37 @@ func TestWorker_GracefulShutdown_NonCooperativeHandlerExitsAfterGracePeriod(t *t
 		t.Errorf("expected no completions for timed-out task, got %v", got)
 	}
 }
+
+func TestWorker_ProcessTask_PermanentError_BypassesCustomIsRetryable(t *testing.T) {
+	repo := &mockTaskRepository{}
+	w, registry := newTestWorker(t, repo)
+
+	w.WithRetryPolicy(task.RetryPolicy{
+		MaxAttempts: 5,
+		BaseDelay:   10 * time.Millisecond,
+		MaxDelay:    50 * time.Millisecond,
+		IsRetryable: func(err error) bool {
+			return true
+		},
+	})
+
+	if err := registry.Register("billing.charge", func(ctx context.Context, got task.Task) error {
+		return task.NewPermanentError(errors.New("card revoked"))
+	}); err != nil {
+		t.Fatalf("Register() error = %v", err)
+	}
+
+	w.processTask(context.Background(), task.Task{
+		ID:       "task-perm-custom-policy",
+		Type:     "billing.charge",
+		Attempts: 1,
+	})
+
+	if len(repo.retriedCalls()) != 0 {
+		t.Errorf("expected no retries for permanent error, got %v", repo.retriedCalls())
+	}
+	failed := repo.failedIDs()
+	if len(failed) != 1 || failed[0] != "task-perm-custom-policy" {
+		t.Errorf("failed IDs = %v, want ['task-perm-custom-policy']", failed)
+	}
+}

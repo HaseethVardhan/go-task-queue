@@ -14,6 +14,7 @@ const (
 var (
 	ErrLeaseLost           = errors.New("task lease lost")
 	ErrIdempotencyConflict = errors.New("idempotency key reused with different payload")
+	ErrTaskNotFailed       = errors.New("task is not in failed state")
 )
 
 type Status = string

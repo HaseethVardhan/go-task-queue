@@ -5,9 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
@@ -20,9 +22,38 @@ func (m *mockSubmitter) Submit(ctx context.Context, t task.Task) (task.Task, boo
 	return m.submitFunc(ctx, t)
 }
 
-type mockGetter struct{}
+type mockGetter struct {
+	getByIDFunc       func(ctx context.Context, id string) (task.Task, error)
+	listFailedFunc    func(ctx context.Context, limit, offset int) ([]task.Task, error)
+	getFailedByIDFunc func(ctx context.Context, id string) (task.Task, error)
+	retryFailedFunc   func(ctx context.Context, id string) (task.Task, error)
+}
 
 func (m *mockGetter) GetByID(ctx context.Context, id string) (task.Task, error) {
+	if m.getByIDFunc != nil {
+		return m.getByIDFunc(ctx, id)
+	}
+	return task.Task{}, sql.ErrNoRows
+}
+
+func (m *mockGetter) ListFailed(ctx context.Context, limit, offset int) ([]task.Task, error) {
+	if m.listFailedFunc != nil {
+		return m.listFailedFunc(ctx, limit, offset)
+	}
+	return []task.Task{}, nil
+}
+
+func (m *mockGetter) GetFailedByID(ctx context.Context, id string) (task.Task, error) {
+	if m.getFailedByIDFunc != nil {
+		return m.getFailedByIDFunc(ctx, id)
+	}
+	return task.Task{}, sql.ErrNoRows
+}
+
+func (m *mockGetter) RetryFailed(ctx context.Context, id string) (task.Task, error) {
+	if m.retryFailedFunc != nil {
+		return m.retryFailedFunc(ctx, id)
+	}
 	return task.Task{}, sql.ErrNoRows
 }
 
@@ -182,4 +213,164 @@ func TestHandler_BeginShutdown_RejectsNewTasksAndAllowsReads(t *testing.T) {
 	if healthRec.Code != http.StatusOK {
 		t.Fatalf("GET /health status = %d, want %d", healthRec.Code, http.StatusOK)
 	}
+
+	dlqListReq := httptest.NewRequest(http.MethodGet, "/dlq", nil)
+	dlqListRec := httptest.NewRecorder()
+	mux.ServeHTTP(dlqListRec, dlqListReq)
+	if dlqListRec.Code != http.StatusOK {
+		t.Fatalf("GET /dlq status = %d, want %d", dlqListRec.Code, http.StatusOK)
+	}
+
+	dlqRetryReq := httptest.NewRequest(http.MethodPost, "/dlq/task-123/retry", nil)
+	dlqRetryRec := httptest.NewRecorder()
+	mux.ServeHTTP(dlqRetryRec, dlqRetryReq)
+	if dlqRetryRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /dlq/{id}/retry status = %d, want %d", dlqRetryRec.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestDLQEndpoints(t *testing.T) {
+	errMsg := "boom"
+	failedAt := time.Now().UTC().Truncate(time.Second)
+
+	t.Run("GET /dlq lists failed tasks with default and explicit pagination", func(t *testing.T) {
+		var gotLimit, gotOffset int
+		h := NewHandler(&mockSubmitter{}, &mockGetter{
+			listFailedFunc: func(ctx context.Context, limit, offset int) ([]task.Task, error) {
+				gotLimit = limit
+				gotOffset = offset
+				return []task.Task{{
+					ID:            "task-dlq-1",
+					Type:          "email.send",
+					Status:        task.StatusFailed,
+					Attempts:      5,
+					LastError:     &errMsg,
+					LastAttemptAt: &failedAt,
+				}}, nil
+			},
+		})
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dlq", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /dlq status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		if gotLimit != defaultDLQLimit || gotOffset != 0 {
+			t.Errorf("default pagination = (%d, %d), want (%d, 0)", gotLimit, gotOffset, defaultDLQLimit)
+		}
+
+		rec2 := httptest.NewRecorder()
+		mux.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/dlq?limit=10&offset=20", nil))
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("GET /dlq?limit=10&offset=20 status = %d, want %d", rec2.Code, http.StatusOK)
+		}
+		if gotLimit != 10 || gotOffset != 20 {
+			t.Errorf("explicit pagination = (%d, %d), want (10, 20)", gotLimit, gotOffset)
+		}
+
+		var tasks []task.Task
+		if err := json.Unmarshal(rec2.Body.Bytes(), &tasks); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if len(tasks) != 1 || tasks[0].ID != "task-dlq-1" {
+			t.Errorf("tasks = %+v, want 1 item task-dlq-1", tasks)
+		}
+	})
+
+	t.Run("GET /dlq validates limit and offset", func(t *testing.T) {
+		h := NewHandler(&mockSubmitter{}, &mockGetter{})
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		for _, path := range []string{"/dlq?limit=0", "/dlq?limit=abc", "/dlq?limit=1001", "/dlq?offset=-1", "/dlq?offset=xyz"} {
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("GET %s status = %d, want %d", path, rec.Code, http.StatusBadRequest)
+			}
+		}
+	})
+
+	t.Run("GET /dlq/{id} returns failed task or 404", func(t *testing.T) {
+		h := NewHandler(&mockSubmitter{}, &mockGetter{
+			getFailedByIDFunc: func(ctx context.Context, id string) (task.Task, error) {
+				if id == "task-dlq-1" {
+					return task.Task{ID: id, Status: task.StatusFailed, LastError: &errMsg}, nil
+				}
+				return task.Task{}, sql.ErrNoRows
+			},
+		})
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/dlq/task-dlq-1", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /dlq/task-dlq-1 status = %d, want %d", rec.Code, http.StatusOK)
+		}
+
+		recMissing := httptest.NewRecorder()
+		mux.ServeHTTP(recMissing, httptest.NewRequest(http.MethodGet, "/dlq/missing", nil))
+		if recMissing.Code != http.StatusNotFound {
+			t.Fatalf("GET /dlq/missing status = %d, want %d", recMissing.Code, http.StatusNotFound)
+		}
+	})
+
+	t.Run("POST /dlq/{id}/retry handles success, 404, 409, and 500", func(t *testing.T) {
+		h := NewHandler(&mockSubmitter{}, &mockGetter{
+			retryFailedFunc: func(ctx context.Context, id string) (task.Task, error) {
+				switch id {
+				case "task-dlq-1":
+					return task.Task{
+						ID:            id,
+						Status:        task.StatusPending,
+						Attempts:      0,
+						LastError:     &errMsg,
+						LastAttemptAt: &failedAt,
+					}, nil
+				case "task-non-failed":
+					return task.Task{}, task.ErrTaskNotFailed
+				case "task-db-err":
+					return task.Task{}, errors.New("db error")
+				default:
+					return task.Task{}, sql.ErrNoRows
+				}
+			},
+		})
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		recOK := httptest.NewRecorder()
+		mux.ServeHTTP(recOK, httptest.NewRequest(http.MethodPost, "/dlq/task-dlq-1/retry", nil))
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("POST /dlq/task-dlq-1/retry status = %d, want %d", recOK.Code, http.StatusOK)
+		}
+		var retried task.Task
+		if err := json.Unmarshal(recOK.Body.Bytes(), &retried); err != nil {
+			t.Fatalf("decode retry response: %v", err)
+		}
+		if retried.Status != task.StatusPending || retried.Attempts != 0 || retried.LastError == nil || *retried.LastError != errMsg {
+			t.Errorf("retried task = %+v, want pending with attempts=0 and preserved last_error", retried)
+		}
+
+		recConflict := httptest.NewRecorder()
+		mux.ServeHTTP(recConflict, httptest.NewRequest(http.MethodPost, "/dlq/task-non-failed/retry", nil))
+		if recConflict.Code != http.StatusConflict {
+			t.Fatalf("POST /dlq/task-non-failed/retry status = %d, want %d", recConflict.Code, http.StatusConflict)
+		}
+
+		recNotFound := httptest.NewRecorder()
+		mux.ServeHTTP(recNotFound, httptest.NewRequest(http.MethodPost, "/dlq/task-missing/retry", nil))
+		if recNotFound.Code != http.StatusNotFound {
+			t.Fatalf("POST /dlq/task-missing/retry status = %d, want %d", recNotFound.Code, http.StatusNotFound)
+		}
+
+		recErr := httptest.NewRecorder()
+		mux.ServeHTTP(recErr, httptest.NewRequest(http.MethodPost, "/dlq/task-db-err/retry", nil))
+		if recErr.Code != http.StatusInternalServerError {
+			t.Fatalf("POST /dlq/task-db-err/retry status = %d, want %d", recErr.Code, http.StatusInternalServerError)
+		}
+	})
 }

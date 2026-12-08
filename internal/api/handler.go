@@ -9,6 +9,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync/atomic"
 
@@ -22,7 +23,15 @@ type TaskSubmitter interface {
 
 type TaskGetter interface {
 	GetByID(ctx context.Context, id string) (task.Task, error)
+	ListFailed(ctx context.Context, limit, offset int) ([]task.Task, error)
+	GetFailedByID(ctx context.Context, id string) (task.Task, error)
+	RetryFailed(ctx context.Context, id string) (task.Task, error)
 }
+
+const (
+	defaultDLQLimit = 50
+	maxDLQLimit     = 1000
+)
 
 type Handler struct {
 	taskService  TaskSubmitter
@@ -53,6 +62,9 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /health", h.health)
 	mux.HandleFunc("POST /tasks", h.submitTask)
 	mux.HandleFunc("GET /tasks/{id}", h.getTask)
+	mux.HandleFunc("GET /dlq", h.listDLQ)
+	mux.HandleFunc("GET /dlq/{id}", h.getDLQTask)
+	mux.HandleFunc("POST /dlq/{id}/retry", h.retryDLQTask)
 }
 
 func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
@@ -164,6 +176,87 @@ func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
 		}
 
 		http.Error(w, "failed to retrieve task", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (h *Handler) listDLQ(w http.ResponseWriter, r *http.Request) {
+	limit := defaultDLQLimit
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 1 || parsed > maxDLQLimit {
+			http.Error(w, "invalid limit query parameter", http.StatusBadRequest)
+			return
+		}
+		limit = parsed
+	}
+
+	offset := 0
+	if rawOffset := strings.TrimSpace(r.URL.Query().Get("offset")); rawOffset != "" {
+		parsed, err := strconv.Atoi(rawOffset)
+		if err != nil || parsed < 0 {
+			http.Error(w, "invalid offset query parameter", http.StatusBadRequest)
+			return
+		}
+		offset = parsed
+	}
+
+	tasks, err := h.taskGetter.ListFailed(r.Context(), limit, offset)
+	if err != nil {
+		http.Error(w, "failed to list DLQ tasks", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, tasks)
+}
+
+func (h *Handler) getDLQTask(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		http.Error(w, "task ID is required", http.StatusBadRequest)
+		return
+	}
+
+	t, err := h.taskGetter.GetFailedByID(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "failed task not found", http.StatusNotFound)
+			return
+		}
+
+		http.Error(w, "failed to retrieve DLQ task", http.StatusInternalServerError)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, t)
+}
+
+func (h *Handler) retryDLQTask(w http.ResponseWriter, r *http.Request) {
+	if h.shuttingDown.Load() {
+		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+		return
+	}
+
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		http.Error(w, "task ID is required", http.StatusBadRequest)
+		return
+	}
+
+	t, err := h.taskGetter.RetryFailed(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			http.Error(w, "task not found", http.StatusNotFound)
+			return
+		}
+		if errors.Is(err, task.ErrTaskNotFailed) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+
+		http.Error(w, "failed to retry DLQ task", http.StatusInternalServerError)
 		return
 	}
 

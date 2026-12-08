@@ -176,6 +176,104 @@ func (r *TaskRepository) GetByID(ctx context.Context, id string) (task.Task, err
 	return t, nil
 }
 
+func (r *TaskRepository) ListFailed(ctx context.Context, limit, offset int) ([]task.Task, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	if offset < 0 {
+		offset = 0
+	}
+
+	rows, err := r.db.QueryContext(
+		ctx,
+		`SELECT `+taskColumns+`
+		FROM tasks
+		WHERE status = $1
+		ORDER BY last_attempt_at DESC NULLS LAST, created_at DESC, id DESC
+		LIMIT $2 OFFSET $3`,
+		task.StatusFailed,
+		limit,
+		offset,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list failed tasks: %w", err)
+	}
+	defer rows.Close()
+
+	tasks := make([]task.Task, 0)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, fmt.Errorf("scan failed task: %w", err)
+		}
+		tasks = append(tasks, t)
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate failed tasks: %w", err)
+	}
+
+	return tasks, nil
+}
+
+func (r *TaskRepository) GetFailedByID(ctx context.Context, id string) (task.Task, error) {
+	t, err := scanTask(
+		r.db.QueryRowContext(
+			ctx,
+			`SELECT `+taskColumns+` FROM tasks WHERE id = $1 AND status = $2`,
+			id,
+			task.StatusFailed,
+		),
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return task.Task{}, fmt.Errorf("failed task %q not found: %w", id, err)
+		}
+
+		return task.Task{}, fmt.Errorf("get failed task: %w", err)
+	}
+
+	return t, nil
+}
+
+func (r *TaskRepository) RetryFailed(ctx context.Context, id string) (task.Task, error) {
+	t, err := scanTask(
+		r.db.QueryRowContext(
+			ctx,
+			`UPDATE tasks
+			SET status = $2,
+			    attempts = 0,
+			    available_at = NOW(),
+			    worker_id = NULL,
+			    lease_expires_at = NULL
+			WHERE id = $1
+			  AND status = $3
+			RETURNING `+taskColumns,
+			id,
+			task.StatusPending,
+			task.StatusFailed,
+		),
+	)
+	if err == nil {
+		return t, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return task.Task{}, fmt.Errorf("retry failed task: %w", err)
+	}
+
+	existing, getErr := r.GetByID(ctx, id)
+	if getErr != nil {
+		return task.Task{}, getErr
+	}
+
+	return task.Task{}, fmt.Errorf(
+		"retry failed task %q (status=%s): %w",
+		existing.ID,
+		existing.Status,
+		task.ErrTaskNotFailed,
+	)
+}
+
 func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDuration time.Duration) (task.Task, bool, error) {
 	if workerID == "" {
 		return task.Task{}, false, errors.New("claim task: worker ID cannot be empty")

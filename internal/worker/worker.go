@@ -285,6 +285,9 @@ func (w *Worker) handleTaskError(ctx context.Context, t task.Task, workerID stri
 	if w.RetryPolicy.IsRetryable != nil {
 		isRetryable = w.RetryPolicy.IsRetryable(err)
 	}
+	if task.IsPermanent(err) {
+		isRetryable = false
+	}
 
 	if !isRetryable {
 		if failErr := w.Repo.Fail(ctx, t.ID, workerID, fencingToken, err.Error()); failErr != nil {
