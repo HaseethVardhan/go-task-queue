@@ -14,7 +14,7 @@ var (
 )
 
 type TaskRepository interface {
-	Create(ctx context.Context, t task.Task) error
+	CreateOrGet(ctx context.Context, t task.Task) (task.Task, bool, error)
 }
 
 type TaskService struct {
@@ -31,22 +31,23 @@ func NewTaskService(repo TaskRepository) *TaskService {
 	}
 }
 
-func (s *TaskService) Submit(ctx context.Context, t task.Task) error {
+func (s *TaskService) Submit(ctx context.Context, t task.Task) (task.Task, bool, error) {
 	if t.ID == "" {
-		return ErrInvalidTaskID
+		return task.Task{}, false, ErrInvalidTaskID
 	}
 
 	if t.Type == "" {
-		return ErrInvalidTaskType
+		return task.Task{}, false, ErrInvalidTaskType
 	}
 
 	if err := ctx.Err(); err != nil {
-		return err
+		return task.Task{}, false, err
 	}
 
-	if err := s.repo.Create(ctx, t); err != nil {
-		return fmt.Errorf("submit task:%w", err)
+	saved, created, err := s.repo.CreateOrGet(ctx, t)
+	if err != nil {
+		return task.Task{}, false, fmt.Errorf("submit task:%w", err)
 	}
 
-	return nil
+	return saved, created, nil
 }

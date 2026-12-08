@@ -934,3 +934,141 @@ func TestTaskRepository_ConcurrentRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestTaskRepository_CreateOrGet_Idempotency(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	idemKey := "test-repo-idem-key-001"
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(ctx, `DELETE FROM tasks WHERE idempotency_key = $1`, idemKey)
+	})
+
+	first := task.Task{
+		ID:             "test-idem-001",
+		Type:           "email.send",
+		Payload:        json.RawMessage(`{"a":1,"b":2}`),
+		IdempotencyKey: idemKey,
+	}
+
+	got1, created1, err := repo.CreateOrGet(ctx, first)
+	if err != nil {
+		t.Fatalf("first CreateOrGet() error = %v", err)
+	}
+	if !created1 {
+		t.Fatal("expected created1 = true")
+	}
+	if got1.ID != first.ID || got1.IdempotencyKey != idemKey {
+		t.Errorf("got1 = (%q, %q), want (%q, %q)", got1.ID, got1.IdempotencyKey, first.ID, idemKey)
+	}
+
+	// Duplicate with semantically equivalent JSONB payload (different key order/whitespace).
+	dup := task.Task{
+		ID:             "test-idem-002",
+		Type:           "email.send",
+		Payload:        json.RawMessage(`{ "b" : 2, "a" : 1 }`),
+		IdempotencyKey: idemKey,
+	}
+
+	got2, created2, err := repo.CreateOrGet(ctx, dup)
+	if err != nil {
+		t.Fatalf("duplicate CreateOrGet() error = %v", err)
+	}
+	if created2 {
+		t.Fatal("expected created2 = false for duplicate submission")
+	}
+	if got2.ID != first.ID {
+		t.Errorf("duplicate returned ID = %q, want existing %q", got2.ID, first.ID)
+	}
+
+	// Reuse with different payload must fail with ErrIdempotencyConflict.
+	diffPayload := task.Task{
+		ID:             "test-idem-003",
+		Type:           "email.send",
+		Payload:        json.RawMessage(`{"a":1,"b":999}`),
+		IdempotencyKey: idemKey,
+	}
+	if _, _, err := repo.CreateOrGet(ctx, diffPayload); !errors.Is(err, task.ErrIdempotencyConflict) {
+		t.Errorf("different payload CreateOrGet() error = %v, want ErrIdempotencyConflict", err)
+	}
+
+	// Reuse with different type must also fail with ErrIdempotencyConflict.
+	diffType := task.Task{
+		ID:             "test-idem-004",
+		Type:           "report.generate",
+		Payload:        json.RawMessage(`{"a":1,"b":2}`),
+		IdempotencyKey: idemKey,
+	}
+	if _, _, err := repo.CreateOrGet(ctx, diffType); !errors.Is(err, task.ErrIdempotencyConflict) {
+		t.Errorf("different type CreateOrGet() error = %v, want ErrIdempotencyConflict", err)
+	}
+}
+
+func TestTaskRepository_CreateOrGet_ConcurrentDuplicates(t *testing.T) {
+	db := openTestDB(t)
+	repo := NewTaskRepository(db)
+	ctx := context.Background()
+
+	idemKey := "test-repo-idem-concurrent-001"
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(ctx, `DELETE FROM tasks WHERE idempotency_key = $1`, idemKey)
+	})
+
+	const callers = 10
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+
+	type result struct {
+		id      string
+		created bool
+		err     error
+	}
+	results := make([]result, callers)
+
+	for i := 0; i < callers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			tk, created, err := repo.CreateOrGet(ctx, task.Task{
+				ID:             fmt.Sprintf("test-idem-conc-%02d", idx),
+				Type:           "email.send",
+				Payload:        json.RawMessage(`{"to":"user@example.com"}`),
+				IdempotencyKey: idemKey,
+			})
+			results[idx] = result{id: tk.ID, created: created, err: err}
+		}(i)
+	}
+
+	close(start)
+	wg.Wait()
+
+	createdCount := 0
+	var canonicalID string
+	for i, r := range results {
+		if r.err != nil {
+			t.Fatalf("caller %d error = %v", i, r.err)
+		}
+		if r.created {
+			createdCount++
+		}
+		if canonicalID == "" {
+			canonicalID = r.id
+		} else if r.id != canonicalID {
+			t.Errorf("caller %d got ID %q, want %q", i, r.id, canonicalID)
+		}
+	}
+
+	if createdCount != 1 {
+		t.Errorf("createdCount = %d, want 1", createdCount)
+	}
+
+	var rowCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE idempotency_key = $1`, idemKey).Scan(&rowCount); err != nil {
+		t.Fatalf("count tasks: %v", err)
+	}
+	if rowCount != 1 {
+		t.Errorf("DB row count = %d, want 1", rowCount)
+	}
+}

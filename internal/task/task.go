@@ -11,7 +11,10 @@ const (
 	DefaultHeartbeatInterval = 10 * time.Second
 )
 
-var ErrLeaseLost = errors.New("task lease lost")
+var (
+	ErrLeaseLost           = errors.New("task lease lost")
+	ErrIdempotencyConflict = errors.New("idempotency key reused with different payload")
+)
 
 type Status = string
 
@@ -27,6 +30,7 @@ type Task struct {
 	ID             string          `json:"id"`
 	Type           string          `json:"type"`
 	Payload        json.RawMessage `json:"payload"`
+	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	Status         Status          `json:"status"`
 	Attempts       int             `json:"attempts"`
 	AvailableAt    time.Time       `json:"available_at"`

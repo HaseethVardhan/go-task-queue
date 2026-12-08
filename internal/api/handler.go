@@ -16,7 +16,7 @@ import (
 )
 
 type TaskSubmitter interface {
-	Submit(ctx context.Context, t task.Task) error
+	Submit(ctx context.Context, t task.Task) (task.Task, bool, error)
 }
 
 type TaskGetter interface {
@@ -66,6 +66,12 @@ type submitTaskResponse struct {
 }
 
 func (h *Handler) submitTask(w http.ResponseWriter, r *http.Request) {
+	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idempotencyKey == "" {
+		http.Error(w, "Idempotency-Key header is required", http.StatusBadRequest)
+		return
+	}
+
 	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB
 
 	var req submitTaskRequest
@@ -99,15 +105,21 @@ func (h *Handler) submitTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	t := task.Task{
-		ID:      id,
-		Type:    req.Type,
-		Payload: req.Payload,
+		ID:             id,
+		Type:           req.Type,
+		Payload:        req.Payload,
+		IdempotencyKey: idempotencyKey,
 	}
 
-	if err := h.taskService.Submit(r.Context(), t); err != nil {
+	saved, created, err := h.taskService.Submit(r.Context(), t)
+	if err != nil {
 		if errors.Is(err, service.ErrInvalidTaskID) ||
 			errors.Is(err, service.ErrInvalidTaskType) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if errors.Is(err, task.ErrIdempotencyConflict) {
+			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 
@@ -115,9 +127,14 @@ func (h *Handler) submitTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusAccepted, submitTaskResponse{
-		ID:     id,
-		Status: "pending",
+	statusCode := http.StatusOK
+	if created {
+		statusCode = http.StatusAccepted
+	}
+
+	writeJSON(w, statusCode, submitTaskResponse{
+		ID:     saved.ID,
+		Status: saved.Status,
 	})
 }
 

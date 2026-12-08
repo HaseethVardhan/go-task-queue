@@ -53,6 +53,7 @@ type BenchmarkClient struct {
 	submissionSem chan struct{} // bounded submission concurrency
 	pollingSem    chan struct{} // bounded polling concurrency
 	pollingErrors int64         // atomic counter
+	submitSeq     int64         // atomic counter for unique idempotency keys
 	verbose       bool
 }
 
@@ -138,6 +139,8 @@ func (c *BenchmarkClient) SubmitTask(ctx context.Context, taskType string, paylo
 		return SubmittedTask{}, fmt.Errorf("creating submit request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
+	seq := atomic.AddInt64(&c.submitSeq, 1)
+	req.Header.Set("Idempotency-Key", fmt.Sprintf("loadtest-%d-%d", time.Now().UnixNano(), seq))
 
 	// Record submittedAt BEFORE the HTTP call so latency includes network time.
 	submittedAt := time.Now()

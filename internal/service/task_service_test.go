@@ -9,23 +9,24 @@ import (
 )
 
 type mockTaskRepository struct {
-	createFunc func(context.Context, task.Task) error
-	called     bool
-	created    task.Task
+	createOrGetFunc func(context.Context, task.Task) (task.Task, bool, error)
+	called          bool
+	created         task.Task
 }
 
-func (m *mockTaskRepository) Create(
+func (m *mockTaskRepository) CreateOrGet(
 	ctx context.Context,
 	t task.Task,
-) error {
+) (task.Task, bool, error) {
 	m.called = true
 	m.created = t
 
-	if m.createFunc != nil {
-		return m.createFunc(ctx, t)
+	if m.createOrGetFunc != nil {
+		return m.createOrGetFunc(ctx, t)
 	}
 
-	return nil
+	t.Status = task.StatusPending
+	return t, true, nil
 }
 
 func TestTaskService_Submit_Success(t *testing.T) {
@@ -33,22 +34,27 @@ func TestTaskService_Submit_Success(t *testing.T) {
 	svc := NewTaskService(repo)
 
 	input := task.Task{
-		ID:      "task-001",
-		Type:    "email",
-		Payload: []byte(`{"to":"test@example.com"}`),
+		ID:             "task-001",
+		Type:           "email",
+		Payload:        []byte(`{"to":"test@example.com"}`),
+		IdempotencyKey: "idem-001",
 	}
 
-	err := svc.Submit(context.Background(), input)
+	got, created, err := svc.Submit(context.Background(), input)
 	if err != nil {
 		t.Fatalf("Submit() error = %v", err)
 	}
 
-	if !repo.called {
-		t.Fatal("expected repository Create to be called")
+	if !created {
+		t.Fatal("expected created = true")
 	}
 
-	if repo.created.ID != input.ID {
-		t.Errorf("created ID = %q, want %q", repo.created.ID, input.ID)
+	if !repo.called {
+		t.Fatal("expected repository CreateOrGet to be called")
+	}
+
+	if got.ID != input.ID {
+		t.Errorf("returned ID = %q, want %q", got.ID, input.ID)
 	}
 
 	if repo.created.Type != input.Type {
@@ -56,11 +62,63 @@ func TestTaskService_Submit_Success(t *testing.T) {
 	}
 }
 
+func TestTaskService_Submit_DuplicateReturnsExisting(t *testing.T) {
+	existing := task.Task{
+		ID:             "task-existing",
+		Type:           "email",
+		Payload:        []byte(`{"to":"test@example.com"}`),
+		IdempotencyKey: "idem-dup",
+		Status:         task.StatusCompleted,
+	}
+
+	repo := &mockTaskRepository{
+		createOrGetFunc: func(context.Context, task.Task) (task.Task, bool, error) {
+			return existing, false, nil
+		},
+	}
+	svc := NewTaskService(repo)
+
+	got, created, err := svc.Submit(context.Background(), task.Task{
+		ID:             "task-new",
+		Type:           "email",
+		Payload:        []byte(`{"to":"test@example.com"}`),
+		IdempotencyKey: "idem-dup",
+	})
+	if err != nil {
+		t.Fatalf("Submit() error = %v", err)
+	}
+
+	if created {
+		t.Fatal("expected created = false for duplicate submission")
+	}
+	if got.ID != existing.ID || got.Status != existing.Status {
+		t.Errorf("got = (%q, %q), want (%q, %q)", got.ID, got.Status, existing.ID, existing.Status)
+	}
+}
+
+func TestTaskService_Submit_IdempotencyConflict(t *testing.T) {
+	repo := &mockTaskRepository{
+		createOrGetFunc: func(context.Context, task.Task) (task.Task, bool, error) {
+			return task.Task{}, false, task.ErrIdempotencyConflict
+		},
+	}
+	svc := NewTaskService(repo)
+
+	_, _, err := svc.Submit(context.Background(), task.Task{
+		ID:             "task-conflict",
+		Type:           "email",
+		IdempotencyKey: "idem-conflict",
+	})
+	if !errors.Is(err, task.ErrIdempotencyConflict) {
+		t.Errorf("Submit() error = %v, want %v", err, task.ErrIdempotencyConflict)
+	}
+}
+
 func TestTaskService_Submit_EmptyID(t *testing.T) {
 	repo := &mockTaskRepository{}
 	svc := NewTaskService(repo)
 
-	err := svc.Submit(context.Background(), task.Task{
+	_, _, err := svc.Submit(context.Background(), task.Task{
 		Type: "email",
 	})
 
@@ -77,7 +135,7 @@ func TestTaskService_Submit_EmptyType(t *testing.T) {
 	repo := &mockTaskRepository{}
 	svc := NewTaskService(repo)
 
-	err := svc.Submit(context.Background(), task.Task{
+	_, _, err := svc.Submit(context.Background(), task.Task{
 		ID: "task-002",
 	})
 
@@ -94,13 +152,13 @@ func TestTaskService_Submit_RepositoryError(t *testing.T) {
 	expectedErr := errors.New("database unavailable")
 
 	repo := &mockTaskRepository{
-		createFunc: func(context.Context, task.Task) error {
-			return expectedErr
+		createOrGetFunc: func(context.Context, task.Task) (task.Task, bool, error) {
+			return task.Task{}, false, expectedErr
 		},
 	}
 	svc := NewTaskService(repo)
 
-	err := svc.Submit(context.Background(), task.Task{
+	_, _, err := svc.Submit(context.Background(), task.Task{
 		ID:   "task-003",
 		Type: "email",
 	})
@@ -117,7 +175,7 @@ func TestTaskService_Submit_CancelledContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	err := svc.Submit(ctx, task.Task{
+	_, _, err := svc.Submit(ctx, task.Task{
 		ID:   "task-004",
 		Type: "email",
 	})

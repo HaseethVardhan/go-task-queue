@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"math/rand"
+	"strings"
 	"time"
 
 	"github.com/HaseethVardhan/go-task-queue/internal/handler"
@@ -15,21 +16,27 @@ import (
 
 const maxDurationMs = 60_000
 
+type EmailDeliveryRecorder interface {
+	RecordEmailDelivery(ctx context.Context, taskID, idempotencyKey string, payload json.RawMessage) (bool, error)
+}
+
 type config struct {
 	MinDurationMs      *int     `json:"minDurationMs"`
 	MaxDurationMs      *int     `json:"maxDurationMs"`
 	FailureProbability *float64 `json:"failureProbability"`
 	Permanent          *bool    `json:"permanent"`
+	IdempotencyKey     *string  `json:"idempotencyKey"`
 }
 
 type simulation struct {
-	name   string
-	minMs  int
-	maxMs  int
-	stages []string
+	name          string
+	minMs         int
+	maxMs         int
+	stages        []string
+	emailRecorder EmailDeliveryRecorder
 }
 
-func RegisterHandlers(registry *handler.Registry) error {
+func RegisterHandlers(registry *handler.Registry, emailRecorder EmailDeliveryRecorder) error {
 	handlers := []struct {
 		taskType string
 		handler  handler.Handler
@@ -37,10 +44,11 @@ func RegisterHandlers(registry *handler.Registry) error {
 		{
 			taskType: "email.send",
 			handler: simulation{
-				name:   "email.send",
-				minMs:  100,
-				maxMs:  500,
-				stages: []string{"sending email"},
+				name:          "email.send",
+				minMs:         100,
+				maxMs:         500,
+				stages:        []string{"sending email"},
+				emailRecorder: emailRecorder,
 			}.Handle,
 		},
 		{
@@ -135,6 +143,24 @@ func (s simulation) Handle(ctx context.Context, t task.Task) error {
 
 		if err := sleep(ctx, stageDuration); err != nil {
 			return fmt.Errorf("%s cancelled during %q: %w", s.name, stage, err)
+		}
+	}
+
+	if s.emailRecorder != nil {
+		key := t.ID
+		if cfg.IdempotencyKey != nil && strings.TrimSpace(*cfg.IdempotencyKey) != "" {
+			key = strings.TrimSpace(*cfg.IdempotencyKey)
+		}
+		payload := t.Payload
+		if len(payload) == 0 {
+			payload = json.RawMessage(`{}`)
+		}
+		inserted, err := s.emailRecorder.RecordEmailDelivery(ctx, t.ID, key, payload)
+		if err != nil {
+			return fmt.Errorf("%s record delivery: %w", s.name, err)
+		}
+		if !inserted {
+			log.Printf("Task %s: %s delivery already recorded for key %q (skipping duplicate)", t.ID, s.name, key)
 		}
 	}
 

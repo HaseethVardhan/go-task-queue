@@ -19,50 +19,25 @@ func NewTaskRepository(db *sql.DB) *TaskRepository {
 	return &TaskRepository{db: db}
 }
 
-func (r *TaskRepository) Create(ctx context.Context, t task.Task) error {
-	payload := t.Payload
-	if payload == nil {
-		payload = json.RawMessage(`{}`)
+func nullableString(s string) sql.NullString {
+	if s == "" {
+		return sql.NullString{}
 	}
-
-	var err error
-	if t.AvailableAt.IsZero() {
-		_, err = r.db.ExecContext(
-			ctx,
-			`INSERT INTO tasks (id, type, payload)
-			VALUES ($1, $2, $3)`,
-			t.ID,
-			t.Type,
-			payload,
-		)
-	} else {
-		_, err = r.db.ExecContext(
-			ctx,
-			`INSERT INTO tasks (id, type, payload, available_at)
-			VALUES ($1, $2, $3, $4)`,
-			t.ID,
-			t.Type,
-			payload,
-			t.AvailableAt,
-		)
-	}
-
-	if err != nil {
-		return fmt.Errorf("create task: %w", err)
-	}
-
-	return nil
+	return sql.NullString{String: s, Valid: true}
 }
 
-func (r *TaskRepository) GetByID(ctx context.Context, id string) (task.Task, error) {
+const taskColumns = `id, type, payload, status, attempts, available_at, last_error, last_attempt_at, worker_id, lease_expires_at, fencing_token, idempotency_key`
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanTask(scanner rowScanner, extraDest ...any) (task.Task, error) {
 	var t task.Task
 	var payload []byte
+	var idempotencyKey sql.NullString
 
-	err := r.db.QueryRowContext(
-		ctx,
-		`SELECT id, type, payload, status, attempts, available_at, last_error, last_attempt_at, worker_id, lease_expires_at, fencing_token FROM tasks WHERE id = $1`,
-		id,
-	).Scan(
+	dest := []any{
 		&t.ID,
 		&t.Type,
 		&payload,
@@ -74,8 +49,122 @@ func (r *TaskRepository) GetByID(ctx context.Context, id string) (task.Task, err
 		&t.WorkerID,
 		&t.LeaseExpiresAt,
 		&t.FencingToken,
-	)
+		&idempotencyKey,
+	}
+	dest = append(dest, extraDest...)
 
+	if err := scanner.Scan(dest...); err != nil {
+		return task.Task{}, err
+	}
+
+	t.Payload = json.RawMessage(payload)
+	t.IdempotencyKey = idempotencyKey.String
+	return t, nil
+}
+
+func (r *TaskRepository) Create(ctx context.Context, t task.Task) error {
+	payload := t.Payload
+	if len(payload) == 0 {
+		payload = json.RawMessage(`{}`)
+	}
+	key := nullableString(t.IdempotencyKey)
+
+	var err error
+	if t.AvailableAt.IsZero() {
+		_, err = r.db.ExecContext(
+			ctx,
+			`INSERT INTO tasks (id, type, payload, idempotency_key)
+			VALUES ($1, $2, $3, $4)`,
+			t.ID,
+			t.Type,
+			string(payload),
+			key,
+		)
+	} else {
+		_, err = r.db.ExecContext(
+			ctx,
+			`INSERT INTO tasks (id, type, payload, idempotency_key, available_at)
+			VALUES ($1, $2, $3, $4, $5)`,
+			t.ID,
+			t.Type,
+			string(payload),
+			key,
+			t.AvailableAt,
+		)
+	}
+
+	if err != nil {
+		return fmt.Errorf("create task: %w", err)
+	}
+
+	return nil
+}
+
+func (r *TaskRepository) CreateOrGet(ctx context.Context, t task.Task) (task.Task, bool, error) {
+	payload := t.Payload
+	if len(payload) == 0 {
+		payload = json.RawMessage(`{}`)
+	}
+	key := nullableString(t.IdempotencyKey)
+
+	var insertQuery string
+	var args []any
+	if t.AvailableAt.IsZero() {
+		insertQuery = `
+			INSERT INTO tasks (id, type, payload, idempotency_key)
+			VALUES ($1, $2, $3, $4)
+			ON CONFLICT (idempotency_key) DO NOTHING
+			RETURNING ` + taskColumns
+		args = []any{t.ID, t.Type, string(payload), key}
+	} else {
+		insertQuery = `
+			INSERT INTO tasks (id, type, payload, idempotency_key, available_at)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (idempotency_key) DO NOTHING
+			RETURNING ` + taskColumns
+		args = []any{t.ID, t.Type, string(payload), key, t.AvailableAt}
+	}
+
+	createdTask, err := scanTask(r.db.QueryRowContext(ctx, insertQuery, args...))
+	if err == nil {
+		return createdTask, true, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) || !key.Valid {
+		return task.Task{}, false, fmt.Errorf("create task: %w", err)
+	}
+
+	var payloadMatches bool
+	existing, err := scanTask(
+		r.db.QueryRowContext(
+			ctx,
+			`SELECT `+taskColumns+`, (type = $2 AND payload = $3::jsonb) AS payload_matches
+			FROM tasks
+			WHERE idempotency_key = $1`,
+			t.IdempotencyKey,
+			t.Type,
+			string(payload),
+		),
+		&payloadMatches,
+	)
+	if err != nil {
+		return task.Task{}, false, fmt.Errorf("get existing idempotent task: %w", err)
+	}
+
+	if !payloadMatches {
+		return task.Task{}, false, task.ErrIdempotencyConflict
+	}
+
+	return existing, false, nil
+}
+
+func (r *TaskRepository) GetByID(ctx context.Context, id string) (task.Task, error) {
+	t, err := scanTask(
+		r.db.QueryRowContext(
+			ctx,
+			`SELECT `+taskColumns+` FROM tasks WHERE id = $1`,
+			id,
+		),
+	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return task.Task{}, fmt.Errorf("task %q not found: %w", id, err)
@@ -84,7 +173,6 @@ func (r *TaskRepository) GetByID(ctx context.Context, id string) (task.Task, err
 		return task.Task{}, fmt.Errorf("get task: %w", err)
 	}
 
-	t.Payload = json.RawMessage(payload)
 	return t, nil
 }
 
@@ -97,12 +185,10 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 	}
 	leaseSeconds := leaseDuration.Seconds()
 
-	var t task.Task
-	var payload []byte
-
-	err := r.db.QueryRowContext(
-		ctx,
-		`
+	t, err := scanTask(
+		r.db.QueryRowContext(
+			ctx,
+			`
 		WITH failed_exhausted AS (
 			UPDATE tasks
 			SET status = 'failed',
@@ -145,23 +231,11 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 		    lease_expires_at = NOW() + make_interval(secs => $2),
 		    fencing_token = fencing_token + 1
 		WHERE id = (SELECT id FROM next_task)
-		RETURNING id, type, payload, status, attempts, available_at, last_error, last_attempt_at, worker_id, lease_expires_at, fencing_token
-		`,
-		workerID,
-		leaseSeconds,
-		task.DefaultMaxAttempts,
-	).Scan(
-		&t.ID,
-		&t.Type,
-		&payload,
-		&t.Status,
-		&t.Attempts,
-		&t.AvailableAt,
-		&t.LastError,
-		&t.LastAttemptAt,
-		&t.WorkerID,
-		&t.LeaseExpiresAt,
-		&t.FencingToken,
+		RETURNING `+taskColumns,
+			workerID,
+			leaseSeconds,
+			task.DefaultMaxAttempts,
+		),
 	)
 
 	if err != nil {
@@ -171,7 +245,6 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 		return task.Task{}, false, fmt.Errorf("claim task: %w", err)
 	}
 
-	t.Payload = payload
 	return t, true, nil
 }
 
@@ -350,4 +423,36 @@ func (r *TaskRepository) ScheduleRetry(ctx context.Context, id string, workerID 
 
 func (r *TaskRepository) Retry(ctx context.Context, id string, workerID string, fencingToken int64, availableAt time.Time, lastError string) error {
 	return r.ScheduleRetry(ctx, id, workerID, fencingToken, availableAt, lastError)
+}
+
+func (r *TaskRepository) RecordEmailDelivery(ctx context.Context, taskID, idempotencyKey string, payload json.RawMessage) (bool, error) {
+	if taskID == "" {
+		return false, errors.New("record email delivery: task ID cannot be empty")
+	}
+	if idempotencyKey == "" {
+		return false, errors.New("record email delivery: idempotency key cannot be empty")
+	}
+	if len(payload) == 0 {
+		payload = json.RawMessage(`{}`)
+	}
+
+	result, err := r.db.ExecContext(
+		ctx,
+		`INSERT INTO email_deliveries (task_id, idempotency_key, payload)
+		VALUES ($1, $2, $3)
+		ON CONFLICT (idempotency_key) DO NOTHING`,
+		taskID,
+		idempotencyKey,
+		string(payload),
+	)
+	if err != nil {
+		return false, fmt.Errorf("record email delivery: %w", err)
+	}
+
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("check email delivery insert: %w", err)
+	}
+
+	return rowsAffected == 1, nil
 }

@@ -44,7 +44,7 @@ func main() {
 
 	registry := handler.NewRegistry()
 
-	if err := simulation.RegisterHandlers(registry); err != nil {
+	if err := simulation.RegisterHandlers(registry, repo); err != nil {
 		log.Fatalf("register simulation handlers: %v", err)
 	}
 
