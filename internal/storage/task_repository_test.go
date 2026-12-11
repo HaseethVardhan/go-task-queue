@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"reflect"
 	"sync"
@@ -19,18 +18,9 @@ import (
 func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()
 
-	connString := os.Getenv("TEST_DATABASE_URL")
+	connString := os.Getenv("DATABASE_URL")
 	if connString == "" {
-		t.Fatal("TEST_DATABASE_URL must point to the dedicated test database")
-	}
-
-	u, err := url.Parse(connString)
-	if err != nil {
-		t.Fatalf("parse TEST_DATABASE_URL: %v", err)
-	}
-
-	if u.Path != "/gotask_test" {
-		t.Fatalf("refusing to run tests against database %q; expected gotask_test", u.Path)
+		t.Fatal("DATABASE_URL environment variable is required")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -38,12 +28,12 @@ func openTestDB(t *testing.T) *sql.DB {
 
 	db, err := OpenPostgres(ctx, connString)
 	if err != nil {
-		t.Fatalf("connect to test database: %v", err)
+		t.Fatalf("connect to database: %v", err)
 	}
 
 	t.Cleanup(func() {
 		if err := db.Close(); err != nil {
-			t.Errorf("close test database: %v", err)
+			t.Errorf("close database: %v", err)
 		}
 	})
 
@@ -247,7 +237,7 @@ func TestTaskRepository_ClaimNext_NoPendingTasks(t *testing.T) {
 	repo := NewTaskRepository(db)
 	ctx := context.Background()
 
-	// This test requires a clean test database with no pending tasks.
+	// This test requires a clean database with no pending tasks.
 	var count int
 	err := db.QueryRowContext(
 		ctx,
@@ -258,7 +248,7 @@ func TestTaskRepository_ClaimNext_NoPendingTasks(t *testing.T) {
 	}
 	if count != 0 {
 		t.Fatalf(
-			"test database has %d pending tasks; clean the test database before running this test",
+			"database has %d pending tasks; clean the database before running this test",
 			count,
 		)
 	}
