@@ -1,8 +1,7 @@
-package storage
+package e2e_test
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,94 +12,14 @@ import (
 
 	"github.com/HaseethVardhan/go-task-queue/internal/handler"
 	"github.com/HaseethVardhan/go-task-queue/internal/simulation"
+	"github.com/HaseethVardhan/go-task-queue/internal/storage/postgres"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 	"github.com/HaseethVardhan/go-task-queue/internal/worker"
 )
 
-func insertEmailTask(t *testing.T, db *sql.DB, id string, payload json.RawMessage) {
-	t.Helper()
-
-	_, err := db.ExecContext(
-		context.Background(),
-		`INSERT INTO tasks (id, type, payload, status) VALUES ($1, $2, $3, $4)`,
-		id,
-		"email.send",
-		string(payload),
-		task.StatusPending,
-	)
-	if err != nil {
-		t.Fatalf("insert email task %q: %v", id, err)
-	}
-
-	t.Cleanup(func() {
-		if _, err := db.ExecContext(context.Background(), `DELETE FROM tasks WHERE id = $1`, id); err != nil {
-			t.Errorf("clean up email task %q: %v", id, err)
-		}
-	})
-}
-
-func countEmailDeliveriesByKey(t *testing.T, db *sql.DB, key string) int {
-	t.Helper()
-
-	var count int
-	if err := db.QueryRowContext(
-		context.Background(),
-		`SELECT COUNT(*) FROM email_deliveries WHERE idempotency_key = $1`,
-		key,
-	).Scan(&count); err != nil {
-		t.Fatalf("count email_deliveries for key %q: %v", key, err)
-	}
-	return count
-}
-
-func waitForTaskCompletion(t *testing.T, repo *TaskRepository, taskID string, timeout time.Duration) task.Task {
-	t.Helper()
-
-	deadline := time.Now().Add(timeout)
-	for {
-		got, err := repo.GetByID(context.Background(), taskID)
-		if err == nil && got.Status == task.StatusCompleted {
-			return got
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("task %q did not reach completed status within %v (last=%+v, err=%v)", taskID, timeout, got, err)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-}
-
-func TestEmailDelivery_UniqueConstraint(t *testing.T) {
-	db := openTestDB(t)
-	repo := NewTaskRepository(db)
-	ctx := context.Background()
-
-	taskID := "test-email-unique-001"
-	insertEmailTask(t, db, taskID, json.RawMessage(`{"to":"a@example.com"}`))
-
-	inserted, err := repo.RecordEmailDelivery(ctx, taskID, "email-op-unique-001", json.RawMessage(`{"to":"a@example.com"}`))
-	if err != nil {
-		t.Fatalf("first RecordEmailDelivery() error = %v", err)
-	}
-	if !inserted {
-		t.Fatal("expected inserted = true on first insert")
-	}
-
-	inserted2, err := repo.RecordEmailDelivery(ctx, taskID, "email-op-unique-001", json.RawMessage(`{"to":"a@example.com"}`))
-	if err != nil {
-		t.Fatalf("duplicate RecordEmailDelivery() error = %v", err)
-	}
-	if inserted2 {
-		t.Fatal("expected inserted = false on duplicate idempotency_key")
-	}
-
-	if got := countEmailDeliveriesByKey(t, db, "email-op-unique-001"); got != 1 {
-		t.Errorf("email_deliveries count = %d, want 1", got)
-	}
-}
-
 func TestEmailDelivery_Retries_SingleRecord(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -140,13 +59,9 @@ func TestEmailDelivery_Retries_SingleRecord(t *testing.T) {
 			MaxDelay:    20 * time.Millisecond,
 		})
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		w.Start(ctx)
-	}()
+	done := runWorkerUntilStopped(ctx, w)
 
-	got := waitForTaskCompletion(t, repo, taskID, 4*time.Second)
+	got := waitForTaskStatus(t, repo, taskID, task.StatusCompleted, 4*time.Second)
 	cancel()
 
 	select {
@@ -171,7 +86,7 @@ func TestEmailDelivery_Retries_SingleRecord(t *testing.T) {
 
 func TestEmailDelivery_CrashRecovery_SingleRecord(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	taskID := "test-email-crash-001"
@@ -207,13 +122,9 @@ func TestEmailDelivery_CrashRecovery_SingleRecord(t *testing.T) {
 		WithWorkerID("recovery-worker-2").
 		WithLeaseConfig(time.Second, 200*time.Millisecond)
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		w2.Start(wCtx)
-	}()
+	done := runWorkerUntilStopped(wCtx, w2)
 
-	got := waitForTaskCompletion(t, repo, taskID, 4*time.Second)
+	got := waitForTaskStatus(t, repo, taskID, task.StatusCompleted, 4*time.Second)
 	cancel()
 
 	select {
@@ -238,7 +149,7 @@ func TestEmailDelivery_CrashRecovery_SingleRecord(t *testing.T) {
 
 func TestEmailDelivery_ConcurrentExecution_SingleRecord(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
@@ -271,7 +182,7 @@ func TestEmailDelivery_ConcurrentExecution_SingleRecord(t *testing.T) {
 	}
 
 	for _, id := range taskIDs {
-		waitForTaskCompletion(t, repo, id, 4*time.Second)
+		waitForTaskStatus(t, repo, id, task.StatusCompleted, 4*time.Second)
 	}
 
 	cancel()
@@ -284,7 +195,7 @@ func TestEmailDelivery_ConcurrentExecution_SingleRecord(t *testing.T) {
 
 func TestEmailDelivery_ConcurrentHandlerRace_SingleRecord(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	taskID := "test-email-handler-race-001"

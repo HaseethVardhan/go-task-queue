@@ -1,9 +1,7 @@
-package storage
+package e2e_test
 
 import (
-	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,77 +12,16 @@ import (
 	"testing"
 	"time"
 
-	"github.com/HaseethVardhan/go-task-queue/internal/api"
 	"github.com/HaseethVardhan/go-task-queue/internal/handler"
-	"github.com/HaseethVardhan/go-task-queue/internal/service"
 	"github.com/HaseethVardhan/go-task-queue/internal/simulation"
+	"github.com/HaseethVardhan/go-task-queue/internal/storage/postgres"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 	"github.com/HaseethVardhan/go-task-queue/internal/worker"
 )
 
-func newTestAPIMux(repo *TaskRepository) *http.ServeMux {
-	mux := http.NewServeMux()
-	h := api.NewHandler(service.NewTaskService(repo), repo)
-	h.RegisterRoutes(mux)
-	return mux
-}
-
-func submitTaskViaAPI(t *testing.T, mux *http.ServeMux, idempotencyKey, taskType string, payload json.RawMessage) (int, string) {
-	t.Helper()
-
-	body, err := json.Marshal(map[string]any{
-		"type":    taskType,
-		"payload": payload,
-	})
-	if err != nil {
-		t.Fatalf("marshal submit body: %v", err)
-	}
-
-	req := httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewReader(body))
-	req.Header.Set("Idempotency-Key", idempotencyKey)
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, req)
-
-	var resp struct {
-		ID     string `json:"id"`
-		Status string `json:"status"`
-	}
-	if rec.Code == http.StatusAccepted || rec.Code == http.StatusOK {
-		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-			t.Fatalf("decode submit response: %v", err)
-		}
-	}
-	return rec.Code, resp.ID
-}
-
-func waitForTaskStatus(t *testing.T, repo *TaskRepository, taskID string, wantStatus task.Status, timeout time.Duration) task.Task {
-	t.Helper()
-
-	deadline := time.Now().Add(timeout)
-	for {
-		got, err := repo.GetByID(context.Background(), taskID)
-		if err == nil && got.Status == wantStatus {
-			return got
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("task %q did not reach status %q within %v (last=%+v, err=%v)", taskID, wantStatus, timeout, got, err)
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-}
-
-func runWorkerUntilStopped(ctx context.Context, w *worker.Worker) <-chan struct{} {
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		w.Start(ctx)
-	}()
-	return done
-}
-
 func TestDLQ_ExhaustedRetriesAppearInDLQ(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	mux := newTestAPIMux(repo)
 
 	idemKey := fmt.Sprintf("dlq-exhausted-%d", time.Now().UnixNano())
@@ -164,7 +101,7 @@ func TestDLQ_ExhaustedRetriesAppearInDLQ(t *testing.T) {
 
 func TestDLQ_PermanentFailureEntersDLQImmediately(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	mux := newTestAPIMux(repo)
 
 	idemKey := fmt.Sprintf("dlq-perm-%d", time.Now().UnixNano())
@@ -211,7 +148,7 @@ func TestDLQ_PermanentFailureEntersDLQImmediately(t *testing.T) {
 
 func TestDLQ_NonFailedTasksCannotBeManuallyRetried(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	mux := newTestAPIMux(repo)
 
 	statuses := []task.Status{
@@ -259,7 +196,7 @@ func TestDLQ_NonFailedTasksCannotBeManuallyRetried(t *testing.T) {
 
 func TestDLQ_ConcurrentRetryCannotRequeueTwice(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	mux := newTestAPIMux(repo)
 	ctx := context.Background()
 
@@ -333,7 +270,7 @@ func TestDLQ_ConcurrentRetryCannotRequeueTwice(t *testing.T) {
 
 func TestDLQ_ManualRetry_PreservesHistory_Completes_AndPreservesIdempotency(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	mux := newTestAPIMux(repo)
 	ctx := context.Background()
 
@@ -479,8 +416,8 @@ func TestDLQ_ManualRetry_PreservesHistory_Completes_AndPreservesIdempotency(t *t
 		t.Errorf("tasks row count for idempotency_key %q = %d, want 1", idemKey, taskRowCount)
 	}
 
-	// Also ensure repository GetFailedByID returns sql.ErrNoRows for completed task.
-	if _, err := repo.GetFailedByID(ctx, taskID); !errors.Is(err, sql.ErrNoRows) {
-		t.Errorf("GetFailedByID(%s) after completion err = %v, want sql.ErrNoRows", taskID, err)
+	// Also ensure repository GetFailedByID returns ErrTaskNotFound for completed task.
+	if _, err := repo.GetFailedByID(ctx, taskID); !errors.Is(err, task.ErrTaskNotFound) {
+		t.Errorf("GetFailedByID(%s) after completion err = %v, want ErrTaskNotFound", taskID, err)
 	}
 }

@@ -15,7 +15,7 @@ import (
 	"github.com/HaseethVardhan/go-task-queue/internal/handler"
 	"github.com/HaseethVardhan/go-task-queue/internal/service"
 	"github.com/HaseethVardhan/go-task-queue/internal/simulation"
-	"github.com/HaseethVardhan/go-task-queue/internal/storage"
+	"github.com/HaseethVardhan/go-task-queue/internal/storage/postgres"
 	"github.com/HaseethVardhan/go-task-queue/internal/worker"
 )
 
@@ -41,13 +41,13 @@ func main() {
 	}
 
 	dbCtx, cancel := context.WithTimeout(signalCtx, 5*time.Second)
-	db, err := storage.OpenPostgres(dbCtx, dbURL)
+	db, err := postgres.Open(dbCtx, dbURL)
 	cancel()
 	if err != nil {
 		log.Fatalf("connect to database: %v", err)
 	}
 
-	repo := storage.NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 
 	registry := handler.NewRegistry()
 

@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/HaseethVardhan/go-task-queue/internal/storage"
+	"github.com/HaseethVardhan/go-task-queue/internal/storage/postgres"
 )
 
 func main() {
@@ -19,7 +19,7 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	db, err := storage.OpenPostgres(ctx, connString)
+	db, err := postgres.Open(ctx, connString)
 	if err != nil {
 		log.Fatal(err)
 	}

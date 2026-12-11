@@ -1,4 +1,4 @@
-package storage
+package postgres
 
 import (
 	"context"
@@ -167,7 +167,7 @@ func (r *TaskRepository) GetByID(ctx context.Context, id string) (task.Task, err
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return task.Task{}, fmt.Errorf("task %q not found: %w", id, err)
+			return task.Task{}, fmt.Errorf("task %q not found: %w", id, task.ErrTaskNotFound)
 		}
 
 		return task.Task{}, fmt.Errorf("get task: %w", err)
@@ -227,7 +227,7 @@ func (r *TaskRepository) GetFailedByID(ctx context.Context, id string) (task.Tas
 	)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return task.Task{}, fmt.Errorf("failed task %q not found: %w", id, err)
+			return task.Task{}, fmt.Errorf("failed task %q not found: %w", id, task.ErrTaskNotFound)
 		}
 
 		return task.Task{}, fmt.Errorf("get failed task: %w", err)

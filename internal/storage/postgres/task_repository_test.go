@@ -1,10 +1,11 @@
-package storage
+package postgres_test
 
 import (
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"reflect"
@@ -12,11 +13,58 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HaseethVardhan/go-task-queue/internal/storage/postgres"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
 
+const testDBAdvisoryLockID int64 = 742819305
+
+func TestMain(m *testing.M) {
+	flag.Parse()
+	if !testing.Short() {
+		if connString := os.Getenv("DATABASE_URL"); connString != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			db, err := postgres.Open(ctx, connString)
+			if err != nil {
+				cancel()
+				fmt.Fprintf(os.Stderr, "connect test lock db: %v\n", err)
+				os.Exit(1)
+			}
+			lockConn, err := db.Conn(ctx)
+			if err != nil {
+				cancel()
+				_ = db.Close()
+				fmt.Fprintf(os.Stderr, "acquire test lock conn: %v\n", err)
+				os.Exit(1)
+			}
+			if _, err := lockConn.ExecContext(ctx, `SELECT pg_advisory_lock($1)`, testDBAdvisoryLockID); err != nil {
+				cancel()
+				_ = lockConn.Close()
+				_ = db.Close()
+				fmt.Fprintf(os.Stderr, "acquire test db advisory lock: %v\n", err)
+				os.Exit(1)
+			}
+			cancel()
+
+			code := m.Run()
+
+			unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_, _ = lockConn.ExecContext(unlockCtx, `SELECT pg_advisory_unlock($1)`, testDBAdvisoryLockID)
+			unlockCancel()
+			_ = lockConn.Close()
+			_ = db.Close()
+			os.Exit(code)
+		}
+	}
+	os.Exit(m.Run())
+}
+
 func openTestDB(t *testing.T) *sql.DB {
 	t.Helper()
+
+	if testing.Short() {
+		t.Skip("skipping postgres integration test in short mode")
+	}
 
 	connString := os.Getenv("DATABASE_URL")
 	if connString == "" {
@@ -26,7 +74,7 @@ func openTestDB(t *testing.T) *sql.DB {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	db, err := OpenPostgres(ctx, connString)
+	db, err := postgres.Open(ctx, connString)
 	if err != nil {
 		t.Fatalf("connect to database: %v", err)
 	}
@@ -113,9 +161,23 @@ func insertProcessingTask(
 	})
 }
 
+func countEmailDeliveriesByKey(t *testing.T, db *sql.DB, key string) int {
+	t.Helper()
+
+	var count int
+	if err := db.QueryRowContext(
+		context.Background(),
+		`SELECT COUNT(*) FROM email_deliveries WHERE idempotency_key = $1`,
+		key,
+	).Scan(&count); err != nil {
+		t.Fatalf("count email_deliveries for key %q: %v", key, err)
+	}
+	return count
+}
+
 func TestTaskRepository_CreateAndGetByID(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	want := task.Task{
@@ -160,7 +222,7 @@ func TestTaskRepository_CreateAndGetByID(t *testing.T) {
 
 func TestTaskRepository_GetByID_Status(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 
 	ctx := context.Background()
 	id := "test-status-retrieval"
@@ -183,17 +245,17 @@ func TestTaskRepository_GetByID_Status(t *testing.T) {
 
 func TestTaskRepository_GetByID_NotFound(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 
 	_, err := repo.GetByID(context.Background(), "nonexistent-task")
-	if !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("GetByID() error = %v, want %v", err, sql.ErrNoRows)
+	if !errors.Is(err, task.ErrTaskNotFound) {
+		t.Fatalf("GetByID() error = %v, want %v", err, task.ErrTaskNotFound)
 	}
 }
 
 func TestTaskRepository_ClaimNext(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	insertTestTask(t, db, "claim-test-001", "pending")
@@ -234,7 +296,7 @@ func TestTaskRepository_ClaimNext(t *testing.T) {
 
 func TestTaskRepository_ClaimNext_NoPendingTasks(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	// This test requires a clean database with no pending tasks.
@@ -264,7 +326,7 @@ func TestTaskRepository_ClaimNext_NoPendingTasks(t *testing.T) {
 
 func TestTaskRepository_Complete(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	insertProcessingTask(t, db, "complete-test-001", "worker-1", 1, 1, time.Now().Add(30*time.Second))
@@ -291,7 +353,7 @@ func TestTaskRepository_Complete(t *testing.T) {
 
 func TestTaskRepository_Complete_InvalidStatus(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 
 	insertTestTask(t, db, "complete-pending-001", "pending")
 
@@ -303,7 +365,7 @@ func TestTaskRepository_Complete_InvalidStatus(t *testing.T) {
 
 func TestTaskRepository_Complete_NotFound(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 
 	err := repo.Complete(context.Background(), "complete-missing-001", "worker-1", 1)
 	if err == nil {
@@ -313,7 +375,7 @@ func TestTaskRepository_Complete_NotFound(t *testing.T) {
 
 func TestTaskRepository_Fail(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	insertProcessingTask(t, db, "fail-test-001", "worker-1", 1, 1, time.Now().Add(30*time.Second))
@@ -340,7 +402,7 @@ func TestTaskRepository_Fail(t *testing.T) {
 
 func TestTaskRepository_Fail_InvalidStatus(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 
 	insertTestTask(t, db, "fail-pending-001", "pending")
 
@@ -352,7 +414,7 @@ func TestTaskRepository_Fail_InvalidStatus(t *testing.T) {
 
 func TestTaskRepository_Fail_NotFound(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 
 	err := repo.Fail(context.Background(), "fail-missing-001", "worker-1", 1)
 	if err == nil {
@@ -369,7 +431,7 @@ func TestTaskRepository_ClaimNext_DatabaseError(t *testing.T) {
 
 func TestTaskRepository_SuccessfulRetryFlow(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	id := "test-retry-success-001"
@@ -457,7 +519,7 @@ func TestTaskRepository_SuccessfulRetryFlow(t *testing.T) {
 
 func TestTaskRepository_ExhaustedAttempts(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	id := "test-exhausted-001"
@@ -516,7 +578,7 @@ func TestTaskRepository_ExhaustedAttempts(t *testing.T) {
 
 func TestTaskRepository_PermanentFailure(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	id := "test-perm-fail-001"
@@ -561,7 +623,7 @@ func TestTaskRepository_PermanentFailure(t *testing.T) {
 
 func TestTaskRepository_DelayedRetries(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	id := "test-delayed-retry-001"
@@ -610,7 +672,7 @@ func TestTaskRepository_DelayedRetries(t *testing.T) {
 
 func TestTaskRepository_ConcurrentWorkers(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	const numTasks = 30
@@ -688,7 +750,7 @@ func TestTaskRepository_ConcurrentWorkers(t *testing.T) {
 
 func TestTaskRepository_ExpiredLease_ReclaimAndFencing(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	id := "test-expired-lease-001"
@@ -760,7 +822,7 @@ func TestTaskRepository_ExpiredLease_ReclaimAndFencing(t *testing.T) {
 
 func TestTaskRepository_RenewLease_DelayedHeartbeat(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	id := "test-renew-lease-001"
@@ -792,7 +854,7 @@ func TestTaskRepository_RenewLease_DelayedHeartbeat(t *testing.T) {
 
 func TestTaskRepository_ExpiredLease_MaxAttemptsExhausted(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	expiredID := "test-crash-exhausted-001"
@@ -839,7 +901,7 @@ func TestTaskRepository_ExpiredLease_MaxAttemptsExhausted(t *testing.T) {
 
 func TestTaskRepository_ConcurrentRecovery(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	const numTasks = 15
@@ -927,7 +989,7 @@ func TestTaskRepository_ConcurrentRecovery(t *testing.T) {
 
 func TestTaskRepository_CreateOrGet_Idempotency(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	idemKey := "test-repo-idem-key-001"
@@ -997,7 +1059,7 @@ func TestTaskRepository_CreateOrGet_Idempotency(t *testing.T) {
 
 func TestTaskRepository_CreateOrGet_ConcurrentDuplicates(t *testing.T) {
 	db := openTestDB(t)
-	repo := NewTaskRepository(db)
+	repo := postgres.NewTaskRepository(db)
 	ctx := context.Background()
 
 	idemKey := "test-repo-idem-concurrent-001"
@@ -1060,5 +1122,49 @@ func TestTaskRepository_CreateOrGet_ConcurrentDuplicates(t *testing.T) {
 	}
 	if rowCount != 1 {
 		t.Errorf("DB row count = %d, want 1", rowCount)
+	}
+}
+
+func TestEmailDelivery_UniqueConstraint(t *testing.T) {
+	db := openTestDB(t)
+	repo := postgres.NewTaskRepository(db)
+	ctx := context.Background()
+
+	taskID := "test-email-unique-001"
+	_, err := db.ExecContext(
+		ctx,
+		`INSERT INTO tasks (id, type, payload, status) VALUES ($1, $2, $3, $4)`,
+		taskID,
+		"email.send",
+		`{"to":"a@example.com"}`,
+		task.StatusPending,
+	)
+	if err != nil {
+		t.Fatalf("insert email task %q: %v", taskID, err)
+	}
+	t.Cleanup(func() {
+		if _, err := db.ExecContext(context.Background(), `DELETE FROM tasks WHERE id = $1`, taskID); err != nil {
+			t.Errorf("clean up email task %q: %v", taskID, err)
+		}
+	})
+
+	inserted, err := repo.RecordEmailDelivery(ctx, taskID, "email-op-unique-001", json.RawMessage(`{"to":"a@example.com"}`))
+	if err != nil {
+		t.Fatalf("first RecordEmailDelivery() error = %v", err)
+	}
+	if !inserted {
+		t.Fatal("expected inserted = true on first insert")
+	}
+
+	inserted2, err := repo.RecordEmailDelivery(ctx, taskID, "email-op-unique-001", json.RawMessage(`{"to":"a@example.com"}`))
+	if err != nil {
+		t.Fatalf("duplicate RecordEmailDelivery() error = %v", err)
+	}
+	if inserted2 {
+		t.Fatal("expected inserted = false on duplicate idempotency_key")
+	}
+
+	if got := countEmailDeliveriesByKey(t, db, "email-op-unique-001"); got != 1 {
+		t.Errorf("email_deliveries count = %d, want 1", got)
 	}
 }

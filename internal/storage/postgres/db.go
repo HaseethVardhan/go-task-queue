@@ -1,4 +1,4 @@
-package storage
+package postgres
 
 import (
 	"context"
@@ -9,7 +9,7 @@ import (
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
-func OpenPostgres(ctx context.Context, connString string) (*sql.DB, error) {
+func Open(ctx context.Context, connString string) (*sql.DB, error) {
 	db, err := sql.Open("pgx", connString)
 	if err != nil {
 		return nil, fmt.Errorf("open postgres: %w", err)

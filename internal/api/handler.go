@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -170,7 +169,7 @@ func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
 
 	t, err := h.taskGetter.GetByID(r.Context(), id)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, task.ErrTaskNotFound) {
 			http.Error(w, "task not found", http.StatusNotFound)
 			return
 		}
@@ -221,7 +220,7 @@ func (h *Handler) getDLQTask(w http.ResponseWriter, r *http.Request) {
 
 	t, err := h.taskGetter.GetFailedByID(r.Context(), id)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, task.ErrTaskNotFound) {
 			http.Error(w, "failed task not found", http.StatusNotFound)
 			return
 		}
@@ -247,7 +246,7 @@ func (h *Handler) retryDLQTask(w http.ResponseWriter, r *http.Request) {
 
 	t, err := h.taskGetter.RetryFailed(r.Context(), id)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+		if errors.Is(err, task.ErrTaskNotFound) {
 			http.Error(w, "task not found", http.StatusNotFound)
 			return
 		}

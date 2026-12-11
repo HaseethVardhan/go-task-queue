@@ -3,7 +3,6 @@ package api
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -33,7 +32,7 @@ func (m *mockGetter) GetByID(ctx context.Context, id string) (task.Task, error) 
 	if m.getByIDFunc != nil {
 		return m.getByIDFunc(ctx, id)
 	}
-	return task.Task{}, sql.ErrNoRows
+	return task.Task{}, task.ErrTaskNotFound
 }
 
 func (m *mockGetter) ListFailed(ctx context.Context, limit, offset int) ([]task.Task, error) {
@@ -47,14 +46,14 @@ func (m *mockGetter) GetFailedByID(ctx context.Context, id string) (task.Task, e
 	if m.getFailedByIDFunc != nil {
 		return m.getFailedByIDFunc(ctx, id)
 	}
-	return task.Task{}, sql.ErrNoRows
+	return task.Task{}, task.ErrTaskNotFound
 }
 
 func (m *mockGetter) RetryFailed(ctx context.Context, id string) (task.Task, error) {
 	if m.retryFailedFunc != nil {
 		return m.retryFailedFunc(ctx, id)
 	}
-	return task.Task{}, sql.ErrNoRows
+	return task.Task{}, task.ErrTaskNotFound
 }
 
 func TestSubmitTask_RequiresIdempotencyKey(t *testing.T) {
@@ -299,7 +298,7 @@ func TestDLQEndpoints(t *testing.T) {
 				if id == "task-dlq-1" {
 					return task.Task{ID: id, Status: task.StatusFailed, LastError: &errMsg}, nil
 				}
-				return task.Task{}, sql.ErrNoRows
+				return task.Task{}, task.ErrTaskNotFound
 			},
 		})
 		mux := http.NewServeMux()
@@ -335,7 +334,7 @@ func TestDLQEndpoints(t *testing.T) {
 				case "task-db-err":
 					return task.Task{}, errors.New("db error")
 				default:
-					return task.Task{}, sql.ErrNoRows
+					return task.Task{}, task.ErrTaskNotFound
 				}
 			},
 		})
