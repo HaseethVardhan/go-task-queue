@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 
+	"github.com/HaseethVardhan/go-task-queue/internal/logging"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
 
@@ -24,6 +26,7 @@ type TaskRepository interface {
 type TaskService struct {
 	repo    TaskRepository
 	metrics Metrics
+	logger  *slog.Logger
 }
 
 func NewTaskService(repo TaskRepository) *TaskService {
@@ -39,6 +42,18 @@ func NewTaskService(repo TaskRepository) *TaskService {
 func (s *TaskService) WithMetrics(m Metrics) *TaskService {
 	s.metrics = m
 	return s
+}
+
+func (s *TaskService) WithLogger(l *slog.Logger) *TaskService {
+	s.logger = l
+	return s
+}
+
+func (s *TaskService) log() *slog.Logger {
+	if s.logger != nil {
+		return s.logger
+	}
+	return slog.Default()
 }
 
 func (s *TaskService) Submit(ctx context.Context, t task.Task) (task.Task, bool, error) {
@@ -59,8 +74,14 @@ func (s *TaskService) Submit(ctx context.Context, t task.Task) (task.Task, bool,
 		return task.Task{}, false, fmt.Errorf("submit task:%w", err)
 	}
 
-	if created && s.metrics != nil {
-		s.metrics.TaskSubmitted(saved.Type)
+	if created {
+		if s.metrics != nil {
+			s.metrics.TaskSubmitted(saved.Type)
+		}
+		s.log().Info("Task submitted",
+			slog.String(logging.FieldTaskID, saved.ID),
+			slog.String(logging.FieldTaskType, saved.Type),
+		)
 	}
 
 	return saved, created, nil

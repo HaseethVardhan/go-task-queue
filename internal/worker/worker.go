@@ -6,10 +6,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync/atomic"
 	"time"
 
 	"github.com/HaseethVardhan/go-task-queue/internal/handler"
+	"github.com/HaseethVardhan/go-task-queue/internal/logging"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
 
@@ -46,6 +48,7 @@ type Worker struct {
 	HeartbeatInterval time.Duration
 	ShutdownTimeout   time.Duration
 	Metrics           Metrics
+	Logger            *slog.Logger
 }
 
 func New(id int, repo TaskRepository, registry *handler.Registry) *Worker {
@@ -94,6 +97,18 @@ func (w *Worker) WithMetrics(m Metrics) *Worker {
 	return w
 }
 
+func (w *Worker) WithLogger(l *slog.Logger) *Worker {
+	w.Logger = l
+	return w
+}
+
+func (w *Worker) log() *slog.Logger {
+	if w.Logger != nil {
+		return w.Logger
+	}
+	return slog.Default()
+}
+
 func (w *Worker) workerID() string {
 	if w.WorkerID != "" {
 		return w.WorkerID
@@ -132,25 +147,19 @@ func generateWorkerID(id int) string {
 
 func (w *Worker) Start(ctx context.Context) {
 	workerID := w.workerID()
-	fmt.Printf("Worker %d (%s) started\n", w.ID, workerID)
 
 	for {
 		if err := ctx.Err(); err != nil {
-			fmt.Printf("Worker %d shutting down\n", w.ID)
 			return
 		}
 
 		t, ok, err := w.Repo.ClaimNext(ctx, workerID, w.leaseDuration())
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-				fmt.Printf("Worker %d shutting down\n", w.ID)
 				return
 			}
 
-			fmt.Printf("Worker %d: claim task failed: %v\n", w.ID, err)
-
 			if !sleep(ctx, time.Second) {
-				fmt.Printf("Worker %d shutting down\n", w.ID)
 				return
 			}
 			continue
@@ -158,7 +167,6 @@ func (w *Worker) Start(ctx context.Context) {
 
 		if !ok {
 			if !sleep(ctx, 100*time.Millisecond) {
-				fmt.Printf("Worker %d shutting down\n", w.ID)
 				return
 			}
 			continue
@@ -179,19 +187,23 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 		workerID = *t.WorkerID
 	}
 	fencingToken := t.FencingToken
+	attempt := t.Attempts
+	if attempt <= 0 {
+		attempt = 1
+	}
 
-	fmt.Printf("Worker %d started task %s (%s)\n", w.ID, t.ID, t.Type)
+	w.log().Info("Task execution started",
+		slog.String(logging.FieldTaskID, t.ID),
+		slog.String(logging.FieldTaskType, t.Type),
+		slog.String(logging.FieldWorkerID, workerID),
+		slog.Int(logging.FieldAttempt, attempt),
+	)
 
 	h, err := w.Registry.Get(t.Type)
 	if err != nil {
-		fmt.Printf("Worker %d: cannot execute task %s: %v\n", w.ID, t.ID, err)
 		finalizeCtx, cancelFinalize := context.WithTimeout(context.Background(), defaultFinalizeTimeout)
 		defer cancelFinalize()
-		if failErr := w.Repo.Fail(finalizeCtx, t.ID, workerID, fencingToken, err.Error()); failErr != nil {
-			fmt.Printf("Worker %d: failing task %s failed: %v\n", w.ID, t.ID, failErr)
-		} else if w.Metrics != nil {
-			w.Metrics.TaskFailed(t.Type)
-		}
+		w.failTask(finalizeCtx, t, workerID, fencingToken, attempt, err)
 		return
 	}
 
@@ -243,25 +255,26 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 				grace.Stop()
 				handlerFinished = true
 			case <-grace.C:
-				fmt.Printf("Worker %d: task %s did not exit within cancellation grace period\n", w.ID, t.ID)
 			}
 		}
 	}
 
-	if handlerFinished && w.Metrics != nil {
-		w.Metrics.ObserveTaskDuration(t.Type, time.Since(execStart))
+	var execDuration time.Duration
+	if handlerFinished {
+		execDuration = time.Since(execStart)
+		if w.Metrics != nil {
+			w.Metrics.ObserveTaskDuration(t.Type, execDuration)
+		}
 	}
 
 	stopHB()
 	<-hbDone
 
 	if shutdownTimedOut {
-		fmt.Printf("Worker %d: shutdown timeout exceeded for task %s (token=%d), leaving lease for recovery\n", w.ID, t.ID, fencingToken)
 		return
 	}
 
 	if leaseLost.Load() {
-		fmt.Printf("Worker %d: lost lease for task %s (token=%d), skipping finalization\n", w.ID, t.ID, fencingToken)
 		return
 	}
 
@@ -269,20 +282,32 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 	defer cancelFinalize()
 
 	if handlerErr != nil {
-		fmt.Printf("Worker %d: task %s failed: %v\n", w.ID, t.ID, handlerErr)
+		w.log().Warn("Task execution failed",
+			slog.String(logging.FieldTaskID, t.ID),
+			slog.String(logging.FieldTaskType, t.Type),
+			slog.String(logging.FieldWorkerID, workerID),
+			slog.Int(logging.FieldAttempt, attempt),
+			slog.Int64(logging.FieldDurationMs, execDuration.Milliseconds()),
+			slog.String(logging.FieldError, handlerErr.Error()),
+		)
 		w.handleTaskError(finalizeCtx, t, workerID, fencingToken, handlerErr)
 		return
 	}
 
 	if err := w.Repo.Complete(finalizeCtx, t.ID, workerID, fencingToken); err != nil {
-		fmt.Printf("Worker %d: completing task %s failed: %v\n", w.ID, t.ID, err)
 		return
 	}
 	if w.Metrics != nil {
 		w.Metrics.TaskCompleted(t.Type)
 	}
 
-	fmt.Printf("Worker %d completed task %s\n", w.ID, t.ID)
+	w.log().Info("Task execution completed",
+		slog.String(logging.FieldTaskID, t.ID),
+		slog.String(logging.FieldTaskType, t.Type),
+		slog.String(logging.FieldWorkerID, workerID),
+		slog.Int(logging.FieldAttempt, attempt),
+		slog.Int64(logging.FieldDurationMs, execDuration.Milliseconds()),
+	)
 }
 
 func (w *Worker) runHeartbeat(
@@ -308,12 +333,10 @@ func (w *Worker) runHeartbeat(
 					return
 				}
 				if errors.Is(err, task.ErrLeaseLost) {
-					fmt.Printf("Worker %d: lease lost for task %s (token=%d)\n", w.ID, taskID, fencingToken)
 					leaseLost.Store(true)
 					cancelTask()
 					return
 				}
-				fmt.Printf("Worker %d: heartbeat failed for task %s: %v\n", w.ID, taskID, err)
 			}
 		}
 	}
@@ -328,18 +351,14 @@ func (w *Worker) handleTaskError(ctx context.Context, t task.Task, workerID stri
 		isRetryable = false
 	}
 
-	if !isRetryable {
-		if failErr := w.Repo.Fail(ctx, t.ID, workerID, fencingToken, err.Error()); failErr != nil {
-			fmt.Printf("Worker %d: failing task %s failed: %v\n", w.ID, t.ID, failErr)
-		} else if w.Metrics != nil {
-			w.Metrics.TaskFailed(t.Type)
-		}
-		return
-	}
-
 	attempts := t.Attempts
 	if attempts <= 0 {
 		attempts = 1
+	}
+
+	if !isRetryable {
+		w.failTask(ctx, t, workerID, fencingToken, attempts, err)
+		return
 	}
 
 	maxAttempts := w.RetryPolicy.MaxAttempts
@@ -348,24 +367,42 @@ func (w *Worker) handleTaskError(ctx context.Context, t task.Task, workerID stri
 	}
 
 	if attempts >= maxAttempts {
-		fmt.Printf("Worker %d: task %s exhausted max attempts (%d/%d)\n", w.ID, t.ID, attempts, maxAttempts)
-		if failErr := w.Repo.Fail(ctx, t.ID, workerID, fencingToken, err.Error()); failErr != nil {
-			fmt.Printf("Worker %d: failing task %s failed: %v\n", w.ID, t.ID, failErr)
-		} else if w.Metrics != nil {
-			w.Metrics.TaskFailed(t.Type)
-		}
+		w.failTask(ctx, t, workerID, fencingToken, attempts, err)
 		return
 	}
 
 	delay := w.RetryPolicy.NextDelay(attempts)
 	availableAt := time.Now().Add(delay)
 
-	fmt.Printf("Worker %d: scheduling retry for task %s (attempt %d/%d) in %v\n", w.ID, t.ID, attempts, maxAttempts, delay)
 	if retryErr := w.Repo.ScheduleRetry(ctx, t.ID, workerID, fencingToken, availableAt, err.Error()); retryErr != nil {
-		fmt.Printf("Worker %d: scheduling retry for task %s failed: %v\n", w.ID, t.ID, retryErr)
-	} else if w.Metrics != nil {
+		return
+	}
+	if w.Metrics != nil {
 		w.Metrics.TaskRetried(t.Type)
 	}
+	w.log().Warn("Retry scheduled",
+		slog.String(logging.FieldTaskID, t.ID),
+		slog.String(logging.FieldTaskType, t.Type),
+		slog.String(logging.FieldWorkerID, workerID),
+		slog.Int(logging.FieldAttempt, attempts),
+		slog.String(logging.FieldError, err.Error()),
+	)
+}
+
+func (w *Worker) failTask(ctx context.Context, t task.Task, workerID string, fencingToken int64, attempt int, err error) {
+	if failErr := w.Repo.Fail(ctx, t.ID, workerID, fencingToken, err.Error()); failErr != nil {
+		return
+	}
+	if w.Metrics != nil {
+		w.Metrics.TaskFailed(t.Type)
+	}
+	w.log().Error("Task permanently failed",
+		slog.String(logging.FieldTaskID, t.ID),
+		slog.String(logging.FieldTaskType, t.Type),
+		slog.String(logging.FieldWorkerID, workerID),
+		slog.Int(logging.FieldAttempt, attempt),
+		slog.String(logging.FieldError, err.Error()),
+	)
 }
 
 func sleep(ctx context.Context, duration time.Duration) bool {

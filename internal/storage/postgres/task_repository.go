@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
+	"github.com/HaseethVardhan/go-task-queue/internal/logging"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
 
@@ -26,6 +28,7 @@ type QueueStats struct {
 type TaskRepository struct {
 	db      *sql.DB
 	metrics Metrics
+	logger  *slog.Logger
 }
 
 func NewTaskRepository(db *sql.DB) *TaskRepository {
@@ -35,6 +38,18 @@ func NewTaskRepository(db *sql.DB) *TaskRepository {
 func (r *TaskRepository) WithMetrics(m Metrics) *TaskRepository {
 	r.metrics = m
 	return r
+}
+
+func (r *TaskRepository) WithLogger(l *slog.Logger) *TaskRepository {
+	r.logger = l
+	return r
+}
+
+func (r *TaskRepository) log() *slog.Logger {
+	if r.logger != nil {
+		return r.logger
+	}
+	return slog.Default()
 }
 
 func nullableString(s string) sql.NullString {
@@ -318,7 +333,7 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 				  AND attempts >= $3
 				FOR UPDATE SKIP LOCKED
 			)
-			RETURNING type
+			RETURNING id, type, attempts, last_error
 		),
 		next_task AS (
 			SELECT id, status AS prev_status
@@ -372,8 +387,8 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 		FROM claimed
 		UNION ALL
 		SELECT
-			''::text AS id, type, '{}'::jsonb AS payload, ''::text AS status, 0::int AS attempts,
-			NOW() AS available_at, NULL::text AS last_error, NULL::timestamptz AS last_attempt_at,
+			id, type, '{}'::jsonb AS payload, ''::text AS status, attempts,
+			NOW() AS available_at, last_error, NULL::timestamptz AS last_attempt_at,
 			NULL::text AS worker_id, NULL::timestamptz AS lease_expires_at, 0::bigint AS fencing_token,
 			NULL::text AS idempotency_key,
 			true AS is_exhausted_fail,
@@ -392,7 +407,7 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 	var claimed task.Task
 	var hasClaimed bool
 	var leaseRecovered bool
-	var exhaustedTypes []string
+	var exhaustedTasks []task.Task
 
 	for rows.Next() {
 		var isExhaustedFail bool
@@ -402,7 +417,7 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 			return task.Task{}, false, fmt.Errorf("scan claimed task: %w", err)
 		}
 		if isExhaustedFail {
-			exhaustedTypes = append(exhaustedTypes, rowTask.Type)
+			exhaustedTasks = append(exhaustedTasks, rowTask)
 			continue
 		}
 		claimed = rowTask
@@ -414,13 +429,32 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 		return task.Task{}, false, fmt.Errorf("iterate claimed tasks: %w", err)
 	}
 
-	if r.metrics != nil {
-		for _, taskType := range exhaustedTypes {
-			r.metrics.TaskFailed(taskType)
+	for _, et := range exhaustedTasks {
+		if r.metrics != nil {
+			r.metrics.TaskFailed(et.Type)
 		}
-		if hasClaimed && leaseRecovered {
+		lastErr := "max attempts exhausted: lease expired"
+		if et.LastError != nil && *et.LastError != "" {
+			lastErr = *et.LastError
+		}
+		r.log().Error("Task permanently failed",
+			slog.String(logging.FieldTaskID, et.ID),
+			slog.String(logging.FieldTaskType, et.Type),
+			slog.Int(logging.FieldAttempt, et.Attempts),
+			slog.String(logging.FieldError, lastErr),
+		)
+	}
+
+	if hasClaimed && leaseRecovered {
+		if r.metrics != nil {
 			r.metrics.WorkerLeaseRecovered()
 		}
+		r.log().Warn("Lease recovered",
+			slog.String(logging.FieldTaskID, claimed.ID),
+			slog.String(logging.FieldTaskType, claimed.Type),
+			slog.String(logging.FieldWorkerID, workerID),
+			slog.Int(logging.FieldAttempt, claimed.Attempts),
+		)
 	}
 
 	if !hasClaimed {

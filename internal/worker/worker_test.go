@@ -1,16 +1,20 @@
 package worker
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/HaseethVardhan/go-task-queue/internal/handler"
+	"github.com/HaseethVardhan/go-task-queue/internal/logging"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
 
@@ -1553,6 +1557,265 @@ func TestWorker_Metrics_CompletionRetryFailureAndPanicCleanup(t *testing.T) {
 		}
 		if len(m.durations) != 3 {
 			t.Errorf("durations count = %d, want 3 (only executed handlers)", len(m.durations))
+		}
+	})
+}
+
+func parseLogLines(t *testing.T, raw string) []map[string]any {
+	t.Helper()
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	lines := strings.Split(trimmed, "\n")
+	entries := make([]map[string]any, 0, len(lines))
+	for _, line := range lines {
+		var entry map[string]any
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatalf("unmarshal log line %q: %v", line, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+}
+
+func TestWorker_StructuredLogging(t *testing.T) {
+	t.Run("success logs execution started and completed", func(t *testing.T) {
+		var buf bytes.Buffer
+		repo := &mockTaskRepository{}
+		w, reg := newTestWorker(t, repo)
+		w.WithWorkerID("worker-log-ok").WithLogger(logging.New(&buf))
+
+		_ = reg.Register("email.send", func(ctx context.Context, got task.Task) error {
+			return nil
+		})
+
+		w.processTask(context.Background(), task.Task{
+			ID:       "task-ok-1",
+			Type:     "email.send",
+			Attempts: 2,
+		})
+
+		entries := parseLogLines(t, buf.String())
+		if len(entries) != 2 {
+			t.Fatalf("expected 2 log entries, got %d:\n%s", len(entries), buf.String())
+		}
+
+		start := entries[0]
+		if start["level"] != "INFO" || start["msg"] != "Task execution started" {
+			t.Errorf("start log = %+v", start)
+		}
+		if start[logging.FieldTaskID] != "task-ok-1" ||
+			start[logging.FieldTaskType] != "email.send" ||
+			start[logging.FieldWorkerID] != "worker-log-ok" ||
+			start[logging.FieldAttempt] != float64(2) {
+			t.Errorf("unexpected start fields: %+v", start)
+		}
+
+		done := entries[1]
+		if done["level"] != "INFO" || done["msg"] != "Task execution completed" {
+			t.Errorf("done log = %+v", done)
+		}
+		if done[logging.FieldTaskID] != "task-ok-1" ||
+			done[logging.FieldTaskType] != "email.send" ||
+			done[logging.FieldWorkerID] != "worker-log-ok" ||
+			done[logging.FieldAttempt] != float64(2) {
+			t.Errorf("unexpected completed fields: %+v", done)
+		}
+		if _, ok := done[logging.FieldDurationMs]; !ok {
+			t.Errorf("expected duration_ms on completed log: %+v", done)
+		}
+	})
+
+	t.Run("retryable error logs execution failed and retry scheduled at WARN", func(t *testing.T) {
+		var buf bytes.Buffer
+		repo := &mockTaskRepository{}
+		w, reg := newTestWorker(t, repo)
+		w.WithWorkerID("worker-log-retry").
+			WithLogger(logging.New(&buf)).
+			WithRetryPolicy(task.RetryPolicy{
+				MaxAttempts: 5,
+				BaseDelay:   10 * time.Millisecond,
+				MaxDelay:    50 * time.Millisecond,
+			})
+
+		_ = reg.Register("network.sync", func(ctx context.Context, got task.Task) error {
+			return task.NewRetryableError(errors.New("upstream timeout"))
+		})
+
+		w.processTask(context.Background(), task.Task{
+			ID:       "task-retry-1",
+			Type:     "network.sync",
+			Attempts: 1,
+		})
+
+		entries := parseLogLines(t, buf.String())
+		if len(entries) != 3 {
+			t.Fatalf("expected 3 log entries, got %d:\n%s", len(entries), buf.String())
+		}
+
+		if entries[0]["msg"] != "Task execution started" {
+			t.Errorf("entry 0 = %+v", entries[0])
+		}
+
+		failed := entries[1]
+		if failed["level"] != "WARN" || failed["msg"] != "Task execution failed" {
+			t.Errorf("entry 1 = %+v", failed)
+		}
+		if failed[logging.FieldError] != "upstream timeout" || failed[logging.FieldAttempt] != float64(1) {
+			t.Errorf("unexpected failed fields: %+v", failed)
+		}
+		if _, ok := failed[logging.FieldDurationMs]; !ok {
+			t.Errorf("expected duration_ms on failed log: %+v", failed)
+		}
+
+		retried := entries[2]
+		if retried["level"] != "WARN" || retried["msg"] != "Retry scheduled" {
+			t.Errorf("entry 2 = %+v", retried)
+		}
+		if retried[logging.FieldTaskID] != "task-retry-1" ||
+			retried[logging.FieldTaskType] != "network.sync" ||
+			retried[logging.FieldWorkerID] != "worker-log-retry" ||
+			retried[logging.FieldAttempt] != float64(1) ||
+			retried[logging.FieldError] != "upstream timeout" {
+			t.Errorf("unexpected retry scheduled fields: %+v", retried)
+		}
+	})
+
+	t.Run("permanent error logs execution failed WARN and permanently failed ERROR", func(t *testing.T) {
+		var buf bytes.Buffer
+		repo := &mockTaskRepository{}
+		w, reg := newTestWorker(t, repo)
+		w.WithWorkerID("worker-log-perm").WithLogger(logging.New(&buf))
+
+		_ = reg.Register("billing.charge", func(ctx context.Context, got task.Task) error {
+			return task.NewPermanentError(errors.New("invalid card"))
+		})
+
+		w.processTask(context.Background(), task.Task{
+			ID:       "task-perm-1",
+			Type:     "billing.charge",
+			Attempts: 1,
+		})
+
+		entries := parseLogLines(t, buf.String())
+		if len(entries) != 3 {
+			t.Fatalf("expected 3 log entries, got %d:\n%s", len(entries), buf.String())
+		}
+		if entries[1]["level"] != "WARN" || entries[1]["msg"] != "Task execution failed" {
+			t.Errorf("entry 1 = %+v", entries[1])
+		}
+		perm := entries[2]
+		if perm["level"] != "ERROR" || perm["msg"] != "Task permanently failed" {
+			t.Errorf("entry 2 = %+v", perm)
+		}
+		if perm[logging.FieldTaskID] != "task-perm-1" ||
+			perm[logging.FieldTaskType] != "billing.charge" ||
+			perm[logging.FieldWorkerID] != "worker-log-perm" ||
+			perm[logging.FieldAttempt] != float64(1) ||
+			perm[logging.FieldError] != "invalid card" {
+			t.Errorf("unexpected permanent failure fields: %+v", perm)
+		}
+	})
+
+	t.Run("exhausted retryable error logs execution failed WARN and permanently failed ERROR", func(t *testing.T) {
+		var buf bytes.Buffer
+		repo := &mockTaskRepository{}
+		w, reg := newTestWorker(t, repo)
+		w.WithWorkerID("worker-log-exhaust").
+			WithLogger(logging.New(&buf)).
+			WithRetryPolicy(task.RetryPolicy{
+				MaxAttempts: 3,
+				BaseDelay:   10 * time.Millisecond,
+				MaxDelay:    50 * time.Millisecond,
+			})
+
+		_ = reg.Register("network.sync", func(ctx context.Context, got task.Task) error {
+			return task.NewRetryableError(errors.New("still failing"))
+		})
+
+		w.processTask(context.Background(), task.Task{
+			ID:       "task-exhaust-1",
+			Type:     "network.sync",
+			Attempts: 3,
+		})
+
+		entries := parseLogLines(t, buf.String())
+		if len(entries) != 3 {
+			t.Fatalf("expected 3 log entries, got %d:\n%s", len(entries), buf.String())
+		}
+		if entries[1]["level"] != "WARN" || entries[1]["msg"] != "Task execution failed" {
+			t.Errorf("entry 1 = %+v", entries[1])
+		}
+		perm := entries[2]
+		if perm["level"] != "ERROR" || perm["msg"] != "Task permanently failed" {
+			t.Errorf("entry 2 = %+v", perm)
+		}
+		if perm[logging.FieldAttempt] != float64(3) || perm[logging.FieldError] != "still failing" {
+			t.Errorf("unexpected exhausted failure fields: %+v", perm)
+		}
+	})
+
+	t.Run("unregistered handler logs execution started INFO and permanently failed ERROR", func(t *testing.T) {
+		var buf bytes.Buffer
+		repo := &mockTaskRepository{}
+		w, _ := newTestWorker(t, repo)
+		w.WithWorkerID("worker-log-missing").WithLogger(logging.New(&buf))
+
+		w.processTask(context.Background(), task.Task{
+			ID:       "task-missing-1",
+			Type:     "unknown.job",
+			Attempts: 1,
+		})
+
+		entries := parseLogLines(t, buf.String())
+		if len(entries) != 2 {
+			t.Fatalf("expected 2 log entries, got %d:\n%s", len(entries), buf.String())
+		}
+		if entries[0]["level"] != "INFO" || entries[0]["msg"] != "Task execution started" {
+			t.Errorf("entry 0 = %+v", entries[0])
+		}
+		if entries[1]["level"] != "ERROR" || entries[1]["msg"] != "Task permanently failed" {
+			t.Errorf("entry 1 = %+v", entries[1])
+		}
+		if entries[1][logging.FieldTaskID] != "task-missing-1" ||
+			entries[1][logging.FieldTaskType] != "unknown.job" ||
+			entries[1][logging.FieldWorkerID] != "worker-log-missing" ||
+			entries[1][logging.FieldAttempt] != float64(1) {
+			t.Errorf("unexpected unregistered handler failure fields: %+v", entries[1])
+		}
+	})
+
+	t.Run("repo failure suppresses outcome logs and idle start/stop emits no logs", func(t *testing.T) {
+		var buf bytes.Buffer
+		repo := &mockTaskRepository{
+			completeErr: errors.New("db error"),
+			failErr:     errors.New("db error"),
+			retryErr:    errors.New("db error"),
+		}
+		w, reg := newTestWorker(t, repo)
+		w.WithWorkerID("worker-log-dberr").WithLogger(logging.New(&buf))
+
+		_ = reg.Register("ok.job", func(ctx context.Context, got task.Task) error { return nil })
+		_ = reg.Register("retry.job", func(ctx context.Context, got task.Task) error {
+			return task.NewRetryableError(errors.New("tmp"))
+		})
+
+		w.processTask(context.Background(), task.Task{ID: "t1", Type: "ok.job", Attempts: 1})
+		w.processTask(context.Background(), task.Task{ID: "t2", Type: "retry.job", Attempts: 1})
+		w.processTask(context.Background(), task.Task{ID: "t3", Type: "missing.job", Attempts: 1})
+
+		// Idle worker start/stop should emit no logs.
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		w.Start(ctx)
+
+		entries := parseLogLines(t, buf.String())
+		for _, e := range entries {
+			msg := e["msg"]
+			if msg == "Task execution completed" || msg == "Retry scheduled" || msg == "Task permanently failed" {
+				t.Errorf("unexpected outcome log when repo failed: %+v", e)
+			}
 		}
 	})
 }

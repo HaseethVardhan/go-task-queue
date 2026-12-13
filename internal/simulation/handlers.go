@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"math/rand"
 	"strings"
 	"time"
@@ -128,19 +127,10 @@ func (s simulation) Handle(ctx context.Context, t task.Task) error {
 		durationMs += rand.Intn(maxMs - minMs + 1)
 	}
 
-	log.Printf(
-		"Task %s: starting %s (simulated duration: %dms)",
-		t.ID,
-		s.name,
-		durationMs,
-	)
-
 	stageDuration := time.Duration(durationMs) * time.Millisecond /
 		time.Duration(len(s.stages))
 
 	for _, stage := range s.stages {
-		log.Printf("Task %s: %s", t.ID, stage)
-
 		if err := sleep(ctx, stageDuration); err != nil {
 			return fmt.Errorf("%s cancelled during %q: %w", s.name, stage, err)
 		}
@@ -155,12 +145,8 @@ func (s simulation) Handle(ctx context.Context, t task.Task) error {
 		if len(payload) == 0 {
 			payload = json.RawMessage(`{}`)
 		}
-		inserted, err := s.emailRecorder.RecordEmailDelivery(ctx, t.ID, key, payload)
-		if err != nil {
+		if _, err := s.emailRecorder.RecordEmailDelivery(ctx, t.ID, key, payload); err != nil {
 			return fmt.Errorf("%s record delivery: %w", s.name, err)
-		}
-		if !inserted {
-			log.Printf("Task %s: %s delivery already recorded for key %q (skipping duplicate)", t.ID, s.name, key)
 		}
 	}
 
@@ -172,7 +158,6 @@ func (s simulation) Handle(ctx context.Context, t task.Task) error {
 		return task.NewRetryableError(fmt.Errorf("%s: simulated execution failure", s.name))
 	}
 
-	log.Printf("Task %s: %s completed successfully", t.ID, s.name)
 	return nil
 }
 

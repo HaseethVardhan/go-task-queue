@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/HaseethVardhan/go-task-queue/internal/logging"
 	"github.com/HaseethVardhan/go-task-queue/internal/metrics"
 	"github.com/HaseethVardhan/go-task-queue/internal/storage/postgres"
 )
@@ -82,5 +87,112 @@ func TestRunQueueMetricsRefresher_UpdatesGaugesAndStopsOnCancel(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Errorf("metrics output missing %q\nbody:\n%s", want, body)
 		}
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type stubShutdownHandler struct {
+	called atomic.Bool
+}
+
+func (s *stubShutdownHandler) BeginShutdown() {
+	s.called.Store(true)
+}
+
+type stubCloser struct {
+	closed atomic.Bool
+}
+
+func (s *stubCloser) Close() error {
+	s.closed.Store(true)
+	return nil
+}
+
+func TestRunLifecycle_LogsApplicationStartedAndShuttingDown(t *testing.T) {
+	var buf syncBuffer
+	logger := logging.New(&buf)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+
+	server := &http.Server{
+		Addr:    ln.Addr().String(),
+		Handler: http.NewServeMux(),
+	}
+	sh := &stubShutdownHandler{}
+	db := &stubCloser{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan int, 1)
+	go func() {
+		done <- runLifecycle(ctx, cancel, logger, server, ln, sh, nil, nil, db)
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(buf.String(), "Application started") {
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatalf("Application started not logged in time; got:\n%s", buf.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	cancel()
+
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("exitCode = %d, want 0", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("runLifecycle did not exit after cancellation")
+	}
+
+	if !sh.called.Load() {
+		t.Error("expected BeginShutdown to be called")
+	}
+	if !db.closed.Load() {
+		t.Error("expected db.Close to be called")
+	}
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected exactly 2 log lines, got %d:\n%s", len(lines), buf.String())
+	}
+
+	var first, second map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("unmarshal line 0: %v", err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("unmarshal line 1: %v", err)
+	}
+
+	if first["level"] != "INFO" || first["msg"] != "Application started" {
+		t.Errorf("first log = %+v, want INFO Application started", first)
+	}
+	if second["level"] != "INFO" || second["msg"] != "Application shutting down" {
+		t.Errorf("second log = %+v, want INFO Application shutting down", second)
 	}
 }

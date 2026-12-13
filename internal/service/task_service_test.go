@@ -1,10 +1,13 @@
 package service
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 
+	"github.com/HaseethVardhan/go-task-queue/internal/logging"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
 
@@ -256,6 +259,60 @@ func TestTaskService_Submit_MetricsRecordedOnlyOnNewCreation(t *testing.T) {
 		}
 		if len(m.submitted) != 0 {
 			t.Errorf("expected no submitted metrics on error, got %v", m.submitted)
+		}
+	})
+}
+
+func TestTaskService_Submit_LogsOnlyOnNewCreation(t *testing.T) {
+	t.Run("new task logs Task submitted at INFO", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := logging.New(&buf)
+		svc := NewTaskService(&mockTaskRepository{}).WithLogger(logger)
+
+		_, created, err := svc.Submit(context.Background(), task.Task{
+			ID:             "task-log-1",
+			Type:           "email.send",
+			IdempotencyKey: "idem-log-1",
+		})
+		if err != nil || !created {
+			t.Fatalf("Submit() created=%v err=%v", created, err)
+		}
+
+		var entry map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &entry); err != nil {
+			t.Fatalf("unmarshal log: %v\nraw: %s", err, buf.String())
+		}
+		if entry["level"] != "INFO" || entry["msg"] != "Task submitted" {
+			t.Errorf("unexpected log header: %+v", entry)
+		}
+		if entry[logging.FieldTaskID] != "task-log-1" || entry[logging.FieldTaskType] != "email.send" {
+			t.Errorf("unexpected fields: %+v", entry)
+		}
+		if _, hasWorker := entry[logging.FieldWorkerID]; hasWorker {
+			t.Errorf("task submission should not include worker_id: %+v", entry)
+		}
+	})
+
+	t.Run("idempotent duplicate does not log", func(t *testing.T) {
+		var buf bytes.Buffer
+		logger := logging.New(&buf)
+		repo := &mockTaskRepository{
+			createOrGetFunc: func(context.Context, task.Task) (task.Task, bool, error) {
+				return task.Task{ID: "existing", Type: "email.send", Status: task.StatusPending}, false, nil
+			},
+		}
+		svc := NewTaskService(repo).WithLogger(logger)
+
+		_, created, err := svc.Submit(context.Background(), task.Task{
+			ID:             "task-log-2",
+			Type:           "email.send",
+			IdempotencyKey: "idem-log-dup",
+		})
+		if err != nil || created {
+			t.Fatalf("Submit() created=%v err=%v", created, err)
+		}
+		if buf.Len() != 0 {
+			t.Errorf("expected no log on duplicate submission, got: %s", buf.String())
 		}
 	})
 }

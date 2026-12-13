@@ -1,6 +1,7 @@
 package postgres_test
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,10 +10,12 @@ import (
 	"fmt"
 	"os"
 	"reflect"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/HaseethVardhan/go-task-queue/internal/logging"
 	"github.com/HaseethVardhan/go-task-queue/internal/storage/postgres"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
@@ -1294,5 +1297,78 @@ func TestTaskRepository_ClaimNext_Metrics(t *testing.T) {
 	}
 	if m.recoveries != 1 {
 		t.Errorf("recoveries = %d, want 1", m.recoveries)
+	}
+}
+
+func TestTaskRepository_ClaimNext_StructuredLogs(t *testing.T) {
+	db := openTestDB(t)
+	var buf bytes.Buffer
+	repo := postgres.NewTaskRepository(db).WithLogger(logging.New(&buf))
+	ctx := context.Background()
+
+	// Fresh claim emits no logs.
+	insertTestTask(t, db, "log-fresh-001", task.StatusPending)
+	claimed, ok, err := repo.ClaimNext(ctx, "worker-log-1", 40*time.Millisecond)
+	if err != nil || !ok || claimed.ID != "log-fresh-001" {
+		t.Fatalf("ClaimNext fresh failed: ok=%v err=%v", ok, err)
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("expected no logs on fresh claim, got: %s", buf.String())
+	}
+
+	// Expired lease reclaim emits Lease recovered at WARN.
+	time.Sleep(70 * time.Millisecond)
+	reclaimed, ok, err := repo.ClaimNext(ctx, "worker-log-2", task.DefaultLeaseDuration)
+	if err != nil || !ok || reclaimed.ID != "log-fresh-001" {
+		t.Fatalf("ClaimNext recovery failed: ok=%v err=%v", ok, err)
+	}
+
+	var recEntry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(buf.Bytes()), &recEntry); err != nil {
+		t.Fatalf("unmarshal Lease recovered log: %v\nraw: %s", err, buf.String())
+	}
+	if recEntry["level"] != "WARN" || recEntry["msg"] != "Lease recovered" {
+		t.Errorf("recEntry = %+v, want WARN Lease recovered", recEntry)
+	}
+	if recEntry[logging.FieldTaskID] != "log-fresh-001" ||
+		recEntry[logging.FieldTaskType] != "demo" ||
+		recEntry[logging.FieldWorkerID] != "worker-log-2" ||
+		recEntry[logging.FieldAttempt] != float64(2) {
+		t.Errorf("unexpected Lease recovered fields: %+v", recEntry)
+	}
+
+	buf.Reset()
+
+	// Exhausted expired lease emits Task permanently failed at ERROR.
+	insertProcessingTask(
+		t,
+		db,
+		"log-exhausted-001",
+		"crashed-worker",
+		5,
+		task.DefaultMaxAttempts,
+		time.Now().Add(-10*time.Millisecond),
+	)
+	_, ok, err = repo.ClaimNext(ctx, "worker-log-3", task.DefaultLeaseDuration)
+	if err != nil || ok {
+		t.Fatalf("ClaimNext exhausted got ok=%v err=%v, want ok=false err=nil", ok, err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 1 || lines[0] == "" {
+		t.Fatalf("expected 1 log line, got %q", buf.String())
+	}
+	var failEntry map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &failEntry); err != nil {
+		t.Fatalf("unmarshal Task permanently failed log: %v", err)
+	}
+	if failEntry["level"] != "ERROR" || failEntry["msg"] != "Task permanently failed" {
+		t.Errorf("failEntry = %+v, want ERROR Task permanently failed", failEntry)
+	}
+	if failEntry[logging.FieldTaskID] != "log-exhausted-001" ||
+		failEntry[logging.FieldTaskType] != "demo" ||
+		failEntry[logging.FieldAttempt] != float64(task.DefaultMaxAttempts) ||
+		failEntry[logging.FieldError] != "max attempts exhausted: lease expired" {
+		t.Errorf("unexpected Task permanently failed fields: %+v", failEntry)
 	}
 }
