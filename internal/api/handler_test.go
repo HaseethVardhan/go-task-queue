@@ -7,9 +7,11 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/HaseethVardhan/go-task-queue/internal/metrics"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
 
@@ -372,4 +374,40 @@ func TestDLQEndpoints(t *testing.T) {
 			t.Fatalf("POST /dlq/task-db-err/retry status = %d, want %d", recErr.Code, http.StatusInternalServerError)
 		}
 	})
+}
+
+func TestHandler_MetricsEndpoint(t *testing.T) {
+	collector := metrics.New()
+	collector.TaskSubmitted("email.send")
+	collector.SetQueueStats(3, 1, 2, 4.5)
+
+	h := NewHandler(&mockSubmitter{}, &mockGetter{}).WithMetricsHandler(collector.Handler())
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want %d", rec.Code, http.StatusOK)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`tasks_submitted_total{task_type="email.send"} 1`,
+		`queue_pending_tasks 3`,
+		`queue_processing_tasks 1`,
+		`queue_retry_wait_tasks 2`,
+		`queue_oldest_pending_age_seconds 4.5`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /metrics missing %q\nbody:\n%s", want, body)
+		}
+	}
+
+	h.BeginShutdown()
+	shutdownRec := httptest.NewRecorder()
+	mux.ServeHTTP(shutdownRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if shutdownRec.Code != http.StatusOK {
+		t.Fatalf("GET /metrics during shutdown status = %d, want %d", shutdownRec.Code, http.StatusOK)
+	}
 }

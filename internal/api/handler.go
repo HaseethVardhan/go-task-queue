@@ -33,9 +33,10 @@ const (
 )
 
 type Handler struct {
-	taskService  TaskSubmitter
-	taskGetter   TaskGetter
-	shuttingDown atomic.Bool
+	taskService    TaskSubmitter
+	taskGetter     TaskGetter
+	metricsHandler http.Handler
+	shuttingDown   atomic.Bool
 }
 
 func NewHandler(taskService TaskSubmitter, taskGetter TaskGetter) *Handler {
@@ -53,12 +54,20 @@ func NewHandler(taskService TaskSubmitter, taskGetter TaskGetter) *Handler {
 	}
 }
 
+func (h *Handler) WithMetricsHandler(metricsHandler http.Handler) *Handler {
+	h.metricsHandler = metricsHandler
+	return h
+}
+
 func (h *Handler) BeginShutdown() {
 	h.shuttingDown.Store(true)
 }
 
 func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /health", h.health)
+	if h.metricsHandler != nil {
+		mux.Handle("GET /metrics", h.metricsHandler)
+	}
 	mux.HandleFunc("POST /tasks", h.submitTask)
 	mux.HandleFunc("GET /tasks/{id}", h.getTask)
 	mux.HandleFunc("GET /dlq", h.listDLQ)

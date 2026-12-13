@@ -1396,3 +1396,163 @@ func TestWorker_ProcessTask_PermanentError_BypassesCustomIsRetryable(t *testing.
 		t.Errorf("failed IDs = %v, want ['task-perm-custom-policy']", failed)
 	}
 }
+
+type mockWorkerMetrics struct {
+	mu          sync.Mutex
+	completed   []string
+	failed      []string
+	retried     []string
+	durations   []time.Duration
+	busyCurrent int
+	busyMax     int
+}
+
+func (m *mockWorkerMetrics) TaskCompleted(taskType string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.completed = append(m.completed, taskType)
+}
+
+func (m *mockWorkerMetrics) TaskFailed(taskType string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failed = append(m.failed, taskType)
+}
+
+func (m *mockWorkerMetrics) TaskRetried(taskType string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.retried = append(m.retried, taskType)
+}
+
+func (m *mockWorkerMetrics) ObserveTaskDuration(taskType string, duration time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.durations = append(m.durations, duration)
+}
+
+func (m *mockWorkerMetrics) WorkerBusyInc() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.busyCurrent++
+	if m.busyCurrent > m.busyMax {
+		m.busyMax = m.busyCurrent
+	}
+}
+
+func (m *mockWorkerMetrics) WorkerBusyDec() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.busyCurrent--
+}
+
+func TestWorker_Metrics_CompletionRetryFailureAndPanicCleanup(t *testing.T) {
+	t.Run("success records completion, duration, and busy gauge", func(t *testing.T) {
+		repo := &mockTaskRepository{}
+		m := &mockWorkerMetrics{}
+		w, reg := newTestWorker(t, repo)
+		w.WithMetrics(m)
+
+		var busyDuringHandler int
+		_ = reg.Register("email.send", func(ctx context.Context, got task.Task) error {
+			m.mu.Lock()
+			busyDuringHandler = m.busyCurrent
+			m.mu.Unlock()
+			return nil
+		})
+
+		w.processTask(context.Background(), task.Task{ID: "t-ok", Type: "email.send"})
+
+		if busyDuringHandler != 1 || m.busyCurrent != 0 || m.busyMax != 1 {
+			t.Errorf("busy during=%d current=%d max=%d, want 1/0/1", busyDuringHandler, m.busyCurrent, m.busyMax)
+		}
+		if !reflect.DeepEqual(m.completed, []string{"email.send"}) {
+			t.Errorf("completed = %v, want ['email.send']", m.completed)
+		}
+		if len(m.durations) != 1 {
+			t.Errorf("durations count = %d, want 1", len(m.durations))
+		}
+	})
+
+	t.Run("retryable error records retry and duration", func(t *testing.T) {
+		repo := &mockTaskRepository{}
+		m := &mockWorkerMetrics{}
+		w, reg := newTestWorker(t, repo)
+		w.WithMetrics(m)
+
+		_ = reg.Register("email.send", func(ctx context.Context, got task.Task) error {
+			return task.NewRetryableError(errors.New("temporary"))
+		})
+
+		w.processTask(context.Background(), task.Task{ID: "t-retry", Type: "email.send", Attempts: 1})
+
+		if m.busyCurrent != 0 {
+			t.Errorf("busyCurrent = %d, want 0", m.busyCurrent)
+		}
+		if !reflect.DeepEqual(m.retried, []string{"email.send"}) {
+			t.Errorf("retried = %v, want ['email.send']", m.retried)
+		}
+		if len(m.failed) != 0 || len(m.completed) != 0 {
+			t.Errorf("unexpected failed=%v completed=%v", m.failed, m.completed)
+		}
+		if len(m.durations) != 1 {
+			t.Errorf("durations count = %d, want 1", len(m.durations))
+		}
+	})
+
+	t.Run("handler panic recovers, marks failed, observes duration, and decrements busy", func(t *testing.T) {
+		repo := &mockTaskRepository{}
+		m := &mockWorkerMetrics{}
+		w, reg := newTestWorker(t, repo)
+		w.WithMetrics(m)
+
+		_ = reg.Register("panic.job", func(ctx context.Context, got task.Task) error {
+			panic("unexpected nil pointer")
+		})
+
+		w.processTask(context.Background(), task.Task{ID: "t-panic", Type: "panic.job", Attempts: 1})
+
+		if m.busyCurrent != 0 {
+			t.Errorf("busyCurrent = %d, want 0 after panic", m.busyCurrent)
+		}
+		if !reflect.DeepEqual(m.failed, []string{"panic.job"}) {
+			t.Errorf("failed = %v, want ['panic.job']", m.failed)
+		}
+		if !reflect.DeepEqual(repo.failedIDs(), []string{"t-panic"}) {
+			t.Errorf("repo failedIDs = %v, want ['t-panic']", repo.failedIDs())
+		}
+		if len(m.durations) != 1 {
+			t.Errorf("durations count = %d, want 1", len(m.durations))
+		}
+	})
+
+	t.Run("db error on finalization does not increment outcome counters", func(t *testing.T) {
+		repo := &mockTaskRepository{
+			completeErr: errors.New("db down"),
+			failErr:     errors.New("db down"),
+			retryErr:    errors.New("db down"),
+		}
+		m := &mockWorkerMetrics{}
+		w, reg := newTestWorker(t, repo)
+		w.WithMetrics(m)
+
+		_ = reg.Register("ok.job", func(ctx context.Context, got task.Task) error { return nil })
+		_ = reg.Register("fail.job", func(ctx context.Context, got task.Task) error { return errors.New("boom") })
+		_ = reg.Register("retry.job", func(ctx context.Context, got task.Task) error { return task.NewRetryableError(errors.New("tmp")) })
+
+		w.processTask(context.Background(), task.Task{ID: "1", Type: "ok.job"})
+		w.processTask(context.Background(), task.Task{ID: "2", Type: "fail.job"})
+		w.processTask(context.Background(), task.Task{ID: "3", Type: "retry.job", Attempts: 1})
+		w.processTask(context.Background(), task.Task{ID: "4", Type: "missing.job"})
+
+		if len(m.completed) != 0 || len(m.failed) != 0 || len(m.retried) != 0 {
+			t.Errorf("expected zero outcome counters when DB fails, got completed=%v failed=%v retried=%v", m.completed, m.failed, m.retried)
+		}
+		if m.busyCurrent != 0 {
+			t.Errorf("busyCurrent = %d, want 0", m.busyCurrent)
+		}
+		if len(m.durations) != 3 {
+			t.Errorf("durations count = %d, want 3 (only executed handlers)", len(m.durations))
+		}
+	})
+}

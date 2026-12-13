@@ -11,12 +11,30 @@ import (
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
 
+type Metrics interface {
+	TaskFailed(taskType string)
+	WorkerLeaseRecovered()
+}
+
+type QueueStats struct {
+	Pending                 int
+	Processing              int
+	RetryWait               int
+	OldestPendingAgeSeconds float64
+}
+
 type TaskRepository struct {
-	db *sql.DB
+	db      *sql.DB
+	metrics Metrics
 }
 
 func NewTaskRepository(db *sql.DB) *TaskRepository {
 	return &TaskRepository{db: db}
+}
+
+func (r *TaskRepository) WithMetrics(m Metrics) *TaskRepository {
+	r.metrics = m
+	return r
 }
 
 func nullableString(s string) sql.NullString {
@@ -283,10 +301,9 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 	}
 	leaseSeconds := leaseDuration.Seconds()
 
-	t, err := scanTask(
-		r.db.QueryRowContext(
-			ctx,
-			`
+	rows, err := r.db.QueryContext(
+		ctx,
+		`
 		WITH failed_exhausted AS (
 			UPDATE tasks
 			SET status = 'failed',
@@ -301,10 +318,10 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 				  AND attempts >= $3
 				FOR UPDATE SKIP LOCKED
 			)
-			RETURNING id
+			RETURNING type
 		),
 		next_task AS (
-			SELECT id
+			SELECT id, status AS prev_status
 			FROM tasks
 			WHERE (
 				status IN ('pending', 'retry_wait')
@@ -320,30 +337,97 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 				id
 			FOR UPDATE SKIP LOCKED
 			LIMIT 1
-		)
-		UPDATE tasks
-		SET status = 'processing',
-		    attempts = attempts + 1,
-		    last_attempt_at = NOW(),
-		    worker_id = $1,
-		    lease_expires_at = NOW() + make_interval(secs => $2),
-		    fencing_token = fencing_token + 1
-		WHERE id = (SELECT id FROM next_task)
-		RETURNING `+taskColumns,
-			workerID,
-			leaseSeconds,
-			task.DefaultMaxAttempts,
 		),
+		claimed AS (
+			UPDATE tasks
+			SET status = 'processing',
+			    attempts = attempts + 1,
+			    last_attempt_at = NOW(),
+			    worker_id = $1,
+			    lease_expires_at = NOW() + make_interval(secs => $2),
+			    fencing_token = fencing_token + 1
+			FROM next_task
+			WHERE tasks.id = next_task.id
+			RETURNING
+				tasks.id,
+				tasks.type,
+				tasks.payload,
+				tasks.status,
+				tasks.attempts,
+				tasks.available_at,
+				tasks.last_error,
+				tasks.last_attempt_at,
+				tasks.worker_id,
+				tasks.lease_expires_at,
+				tasks.fencing_token,
+				tasks.idempotency_key,
+				(next_task.prev_status = 'processing') AS lease_recovered
+		)
+		SELECT
+			id, type, payload, status, attempts, available_at, last_error,
+			last_attempt_at, worker_id, lease_expires_at, fencing_token,
+			idempotency_key,
+			false AS is_exhausted_fail,
+			lease_recovered
+		FROM claimed
+		UNION ALL
+		SELECT
+			''::text AS id, type, '{}'::jsonb AS payload, ''::text AS status, 0::int AS attempts,
+			NOW() AS available_at, NULL::text AS last_error, NULL::timestamptz AS last_attempt_at,
+			NULL::text AS worker_id, NULL::timestamptz AS lease_expires_at, 0::bigint AS fencing_token,
+			NULL::text AS idempotency_key,
+			true AS is_exhausted_fail,
+			false AS lease_recovered
+		FROM failed_exhausted
+		`,
+		workerID,
+		leaseSeconds,
+		task.DefaultMaxAttempts,
 	)
-
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return task.Task{}, false, nil
-		}
 		return task.Task{}, false, fmt.Errorf("claim task: %w", err)
 	}
+	defer rows.Close()
 
-	return t, true, nil
+	var claimed task.Task
+	var hasClaimed bool
+	var leaseRecovered bool
+	var exhaustedTypes []string
+
+	for rows.Next() {
+		var isExhaustedFail bool
+		var rowLeaseRecovered bool
+		rowTask, err := scanTask(rows, &isExhaustedFail, &rowLeaseRecovered)
+		if err != nil {
+			return task.Task{}, false, fmt.Errorf("scan claimed task: %w", err)
+		}
+		if isExhaustedFail {
+			exhaustedTypes = append(exhaustedTypes, rowTask.Type)
+			continue
+		}
+		claimed = rowTask
+		hasClaimed = true
+		leaseRecovered = rowLeaseRecovered
+	}
+
+	if err := rows.Err(); err != nil {
+		return task.Task{}, false, fmt.Errorf("iterate claimed tasks: %w", err)
+	}
+
+	if r.metrics != nil {
+		for _, taskType := range exhaustedTypes {
+			r.metrics.TaskFailed(taskType)
+		}
+		if hasClaimed && leaseRecovered {
+			r.metrics.WorkerLeaseRecovered()
+		}
+	}
+
+	if !hasClaimed {
+		return task.Task{}, false, nil
+	}
+
+	return claimed, true, nil
 }
 
 func (r *TaskRepository) RenewLease(ctx context.Context, id string, workerID string, fencingToken int64, leaseDuration time.Duration) error {
@@ -553,4 +637,33 @@ func (r *TaskRepository) RecordEmailDelivery(ctx context.Context, taskID, idempo
 	}
 
 	return rowsAffected == 1, nil
+}
+
+func (r *TaskRepository) GetQueueStats(ctx context.Context) (QueueStats, error) {
+	var stats QueueStats
+	err := r.db.QueryRowContext(
+		ctx,
+		`SELECT
+			COUNT(*) FILTER (WHERE status = 'pending' AND available_at <= NOW()) AS pending_count,
+			COUNT(*) FILTER (WHERE status = 'processing') AS processing_count,
+			COUNT(*) FILTER (WHERE status = 'retry_wait') AS retry_wait_count,
+			GREATEST(
+				0,
+				COALESCE(
+					EXTRACT(EPOCH FROM (NOW() - MIN(created_at) FILTER (WHERE status = 'pending' AND available_at <= NOW()))),
+					0
+				)
+			)::double precision AS oldest_pending_age_seconds
+		FROM tasks`,
+	).Scan(
+		&stats.Pending,
+		&stats.Processing,
+		&stats.RetryWait,
+		&stats.OldestPendingAgeSeconds,
+	)
+	if err != nil {
+		return QueueStats{}, fmt.Errorf("get queue stats: %w", err)
+	}
+
+	return stats, nil
 }

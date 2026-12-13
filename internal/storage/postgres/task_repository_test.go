@@ -1168,3 +1168,131 @@ func TestEmailDelivery_UniqueConstraint(t *testing.T) {
 		t.Errorf("email_deliveries count = %d, want 1", got)
 	}
 }
+
+type mockRepoMetrics struct {
+	mu         sync.Mutex
+	failed     []string
+	recoveries int
+}
+
+func (m *mockRepoMetrics) TaskFailed(taskType string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failed = append(m.failed, taskType)
+}
+
+func (m *mockRepoMetrics) WorkerLeaseRecovered() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.recoveries++
+}
+
+func TestTaskRepository_GetQueueStats(t *testing.T) {
+	db := openTestDB(t)
+	repo := postgres.NewTaskRepository(db)
+	ctx := context.Background()
+
+	// Empty queue returns zeros.
+	stats, err := repo.GetQueueStats(ctx)
+	if err != nil {
+		t.Fatalf("GetQueueStats() error = %v", err)
+	}
+	if stats.Pending != 0 || stats.Processing != 0 || stats.RetryWait != 0 || stats.OldestPendingAgeSeconds != 0 {
+		t.Fatalf("empty queue stats = %+v, want all zeros", stats)
+	}
+
+	// Insert eligible pending tasks (one older by 15s, one newer by 2s), one future pending, one processing, one retry_wait, one completed.
+	insert := func(id, status string, createdOffset, availableOffset time.Duration) {
+		t.Helper()
+		_, err := db.ExecContext(
+			ctx,
+			`INSERT INTO tasks (id, type, payload, status, created_at, available_at)
+			 VALUES ($1, 'email.send', '{}', $2, NOW() + make_interval(secs => $3), NOW() + make_interval(secs => $4))`,
+			id,
+			status,
+			createdOffset.Seconds(),
+			availableOffset.Seconds(),
+		)
+		if err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+		t.Cleanup(func() {
+			_, _ = db.ExecContext(context.Background(), `DELETE FROM tasks WHERE id = $1`, id)
+		})
+	}
+
+	insert("stats-pending-old", task.StatusPending, -15*time.Second, -1*time.Second)
+	insert("stats-pending-new", task.StatusPending, -2*time.Second, 0)
+	insert("stats-pending-future", task.StatusPending, -60*time.Second, 60*time.Second) // Not eligible yet.
+	insert("stats-processing", task.StatusProcessing, -5*time.Second, 0)
+	insert("stats-retry-wait", task.StatusRetryWait, -10*time.Second, 30*time.Second)
+	insert("stats-completed", task.StatusCompleted, -30*time.Second, 0)
+
+	stats, err = repo.GetQueueStats(ctx)
+	if err != nil {
+		t.Fatalf("GetQueueStats() error = %v", err)
+	}
+	if stats.Pending != 2 {
+		t.Errorf("Pending = %d, want 2", stats.Pending)
+	}
+	if stats.Processing != 1 {
+		t.Errorf("Processing = %d, want 1", stats.Processing)
+	}
+	if stats.RetryWait != 1 {
+		t.Errorf("RetryWait = %d, want 1", stats.RetryWait)
+	}
+	if stats.OldestPendingAgeSeconds < 14.0 || stats.OldestPendingAgeSeconds > 20.0 {
+		t.Errorf("OldestPendingAgeSeconds = %v, want ~15s", stats.OldestPendingAgeSeconds)
+	}
+}
+
+func TestTaskRepository_ClaimNext_Metrics(t *testing.T) {
+	db := openTestDB(t)
+	m := &mockRepoMetrics{}
+	repo := postgres.NewTaskRepository(db).WithMetrics(m)
+	ctx := context.Background()
+
+	// Fresh pending task should NOT count as lease recovery.
+	insertTestTask(t, db, "metrics-fresh-001", task.StatusPending)
+	claimed, ok, err := repo.ClaimNext(ctx, "worker-1", 40*time.Millisecond)
+	if err != nil || !ok || claimed.ID != "metrics-fresh-001" {
+		t.Fatalf("ClaimNext fresh failed: ok=%v err=%v", ok, err)
+	}
+	if m.recoveries != 0 {
+		t.Errorf("recoveries after fresh claim = %d, want 0", m.recoveries)
+	}
+
+	// Let lease expire, then reclaim => increments recovery counter.
+	time.Sleep(70 * time.Millisecond)
+	reclaimed, ok, err := repo.ClaimNext(ctx, "worker-2", task.DefaultLeaseDuration)
+	if err != nil || !ok || reclaimed.ID != "metrics-fresh-001" {
+		t.Fatalf("ClaimNext recovery failed: ok=%v err=%v", ok, err)
+	}
+	if m.recoveries != 1 {
+		t.Errorf("recoveries after expired lease reclaim = %d, want 1", m.recoveries)
+	}
+
+	// Exhausted expired lease transitions to failed and records TaskFailed.
+	insertProcessingTask(
+		t,
+		db,
+		"metrics-exhausted-001",
+		"crashed-worker",
+		5,
+		task.DefaultMaxAttempts,
+		time.Now().Add(-10*time.Millisecond),
+	)
+	_, ok, err = repo.ClaimNext(ctx, "worker-3", task.DefaultLeaseDuration)
+	if err != nil {
+		t.Fatalf("ClaimNext exhausted check error = %v", err)
+	}
+	if ok {
+		t.Fatal("expected no task claimed when only exhausted expired task exists")
+	}
+	if len(m.failed) != 1 || m.failed[0] != "demo" {
+		t.Errorf("failed types = %v, want ['demo']", m.failed)
+	}
+	if m.recoveries != 1 {
+		t.Errorf("recoveries = %d, want 1", m.recoveries)
+	}
+}

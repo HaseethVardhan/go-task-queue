@@ -13,12 +13,17 @@ var (
 	ErrInvalidTaskType = errors.New("task type cannot be empty")
 )
 
+type Metrics interface {
+	TaskSubmitted(taskType string)
+}
+
 type TaskRepository interface {
 	CreateOrGet(ctx context.Context, t task.Task) (task.Task, bool, error)
 }
 
 type TaskService struct {
-	repo TaskRepository
+	repo    TaskRepository
+	metrics Metrics
 }
 
 func NewTaskService(repo TaskRepository) *TaskService {
@@ -29,6 +34,11 @@ func NewTaskService(repo TaskRepository) *TaskService {
 	return &TaskService{
 		repo: repo,
 	}
+}
+
+func (s *TaskService) WithMetrics(m Metrics) *TaskService {
+	s.metrics = m
+	return s
 }
 
 func (s *TaskService) Submit(ctx context.Context, t task.Task) (task.Task, bool, error) {
@@ -47,6 +57,10 @@ func (s *TaskService) Submit(ctx context.Context, t task.Task) (task.Task, bool,
 	saved, created, err := s.repo.CreateOrGet(ctx, t)
 	if err != nil {
 		return task.Task{}, false, fmt.Errorf("submit task:%w", err)
+	}
+
+	if created && s.metrics != nil {
+		s.metrics.TaskSubmitted(saved.Type)
 	}
 
 	return saved, created, nil
