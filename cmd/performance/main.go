@@ -22,14 +22,14 @@ import (
 )
 
 const (
-	defaultTaskCount      = 100
+	defaultTaskCount      = 5000
 	defaultGoTaskURL      = "http://localhost:8080"
 	defaultTaskType       = "email.send"
-	defaultMaxConcurrency = 8
+	defaultMaxConcurrency = 50
 	defaultPollInterval   = 500 * time.Millisecond
 	defaultRequestTimeout = 10 * time.Second
 	maxResponseBodyBytes  = 1 << 20
-	maxErrorBodyBytes     = 512
+	maxErrorBodyBytes     = 4 << 10
 )
 
 const (
