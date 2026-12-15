@@ -28,15 +28,19 @@ type TaskGetter interface {
 }
 
 const (
-	defaultDLQLimit = 50
-	maxDLQLimit     = 1000
+	defaultMaxRequestBodyBytes int64 = 1 << 20 // 1 MiB
+	defaultDLQLimit                  = 50
+	defaultMaxDLQLimit               = 1000
 )
 
 type Handler struct {
-	taskService    TaskSubmitter
-	taskGetter     TaskGetter
-	metricsHandler http.Handler
-	shuttingDown   atomic.Bool
+	taskService         TaskSubmitter
+	taskGetter          TaskGetter
+	metricsHandler      http.Handler
+	maxRequestBodyBytes int64
+	defaultDLQLimit     int
+	maxDLQLimit         int
+	shuttingDown        atomic.Bool
 }
 
 func NewHandler(taskService TaskSubmitter, taskGetter TaskGetter) *Handler {
@@ -49,13 +53,38 @@ func NewHandler(taskService TaskSubmitter, taskGetter TaskGetter) *Handler {
 	}
 
 	return &Handler{
-		taskService: taskService,
-		taskGetter:  taskGetter,
+		taskService:         taskService,
+		taskGetter:          taskGetter,
+		maxRequestBodyBytes: defaultMaxRequestBodyBytes,
+		defaultDLQLimit:     defaultDLQLimit,
+		maxDLQLimit:         defaultMaxDLQLimit,
 	}
 }
 
 func (h *Handler) WithMetricsHandler(metricsHandler http.Handler) *Handler {
 	h.metricsHandler = metricsHandler
+	return h
+}
+
+// WithMaxRequestBodyBytes sets the maximum allowed request body size in bytes for POST /tasks.
+func (h *Handler) WithMaxRequestBodyBytes(limit int64) *Handler {
+	if limit > 0 {
+		h.maxRequestBodyBytes = limit
+	}
+	return h
+}
+
+// WithDLQLimits sets the default and maximum page size limits for GET /dlq.
+func (h *Handler) WithDLQLimits(defaultLimit, maxLimit int) *Handler {
+	if defaultLimit > 0 {
+		h.defaultDLQLimit = defaultLimit
+	}
+	if maxLimit > 0 {
+		h.maxDLQLimit = maxLimit
+	}
+	if h.maxDLQLimit < h.defaultDLQLimit {
+		h.maxDLQLimit = h.defaultDLQLimit
+	}
 	return h
 }
 
@@ -103,7 +132,11 @@ func (h *Handler) submitTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20) // 1 MiB
+	maxBodyBytes := h.maxRequestBodyBytes
+	if maxBodyBytes <= 0 {
+		maxBodyBytes = defaultMaxRequestBodyBytes
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 
 	var req submitTaskRequest
 
@@ -191,10 +224,20 @@ func (h *Handler) getTask(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listDLQ(w http.ResponseWriter, r *http.Request) {
-	limit := defaultDLQLimit
+	limit := h.defaultDLQLimit
+	if limit <= 0 {
+		limit = defaultDLQLimit
+	}
+	maxLimit := h.maxDLQLimit
+	if maxLimit <= 0 {
+		maxLimit = defaultMaxDLQLimit
+	}
+	if maxLimit < limit {
+		maxLimit = limit
+	}
 	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
 		parsed, err := strconv.Atoi(rawLimit)
-		if err != nil || parsed < 1 || parsed > maxDLQLimit {
+		if err != nil || parsed < 1 || parsed > maxLimit {
 			http.Error(w, "invalid limit query parameter", http.StatusBadRequest)
 			return
 		}

@@ -57,7 +57,7 @@ func TestRunQueueMetricsRefresher_UpdatesGaugesAndStopsOnCancel(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runQueueMetricsRefresher(ctx, provider, collector, 10*time.Millisecond)
+		runQueueMetricsRefresher(ctx, provider, collector, 10*time.Millisecond, 50*time.Millisecond)
 	}()
 
 	select {
@@ -145,7 +145,7 @@ func TestRunLifecycle_LogsApplicationStartedAndShuttingDown(t *testing.T) {
 
 	done := make(chan int, 1)
 	go func() {
-		done <- runLifecycle(ctx, cancel, logger, server, ln, sh, nil, nil, db)
+		done <- runLifecycle(ctx, cancel, logger, server, ln, sh, nil, nil, db, 5*time.Second)
 	}()
 
 	deadline := time.Now().Add(2 * time.Second)

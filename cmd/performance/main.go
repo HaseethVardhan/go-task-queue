@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	defaultTaskCount      = 1000
+	defaultTaskCount      = 100
 	defaultGoTaskURL      = "http://localhost:8080"
 	defaultTaskType       = "email.send"
 	defaultMaxConcurrency = 8

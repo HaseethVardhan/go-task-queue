@@ -411,3 +411,64 @@ func TestHandler_MetricsEndpoint(t *testing.T) {
 		t.Fatalf("GET /metrics during shutdown status = %d, want %d", shutdownRec.Code, http.StatusOK)
 	}
 }
+
+func TestHandler_CustomLimitsAndServerConfig(t *testing.T) {
+	t.Run("custom DLQ default and max limits", func(t *testing.T) {
+		var gotLimit int
+		h := NewHandler(&mockSubmitter{}, &mockGetter{
+			listFailedFunc: func(ctx context.Context, limit, offset int) ([]task.Task, error) {
+				gotLimit = limit
+				return []task.Task{}, nil
+			},
+		}).WithDLQLimits(10, 25)
+
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		recDefault := httptest.NewRecorder()
+		mux.ServeHTTP(recDefault, httptest.NewRequest(http.MethodGet, "/dlq", nil))
+		if recDefault.Code != http.StatusOK || gotLimit != 10 {
+			t.Fatalf("GET /dlq code=%d limit=%d, want 200 and 10", recDefault.Code, gotLimit)
+		}
+
+		recTooLarge := httptest.NewRecorder()
+		mux.ServeHTTP(recTooLarge, httptest.NewRequest(http.MethodGet, "/dlq?limit=26", nil))
+		if recTooLarge.Code != http.StatusBadRequest {
+			t.Fatalf("GET /dlq?limit=26 status = %d, want %d", recTooLarge.Code, http.StatusBadRequest)
+		}
+	})
+
+	t.Run("custom max request body bytes", func(t *testing.T) {
+		h := NewHandler(&mockSubmitter{
+			submitFunc: func(ctx context.Context, tk task.Task) (task.Task, bool, error) {
+				return tk, true, nil
+			},
+		}, &mockGetter{}).WithMaxRequestBodyBytes(32)
+
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		req := httptest.NewRequest(http.MethodPost, "/tasks", bytes.NewBufferString(`{"type":"email.send","payload":{"data":"this exceeds thirty two bytes"}}`))
+		req.Header.Set("Idempotency-Key", "body-limit-key")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("oversized body status = %d, want %d", rec.Code, http.StatusBadRequest)
+		}
+	})
+
+	t.Run("NewServerWithConfig applies defaults and overrides", func(t *testing.T) {
+		srvDefault := NewServerWithConfig(http.NewServeMux(), ServerConfig{})
+		if srvDefault.Addr != ":8080" || srvDefault.ReadHeaderTimeout != 5*time.Second {
+			t.Fatalf("default server = (%q, %v), want (:8080, 5s)", srvDefault.Addr, srvDefault.ReadHeaderTimeout)
+		}
+
+		srvCustom := NewServerWithConfig(http.NewServeMux(), ServerConfig{
+			Addr:              "127.0.0.1:9999",
+			ReadHeaderTimeout: 12 * time.Second,
+		})
+		if srvCustom.Addr != "127.0.0.1:9999" || srvCustom.ReadHeaderTimeout != 12*time.Second {
+			t.Fatalf("custom server = (%q, %v), want (127.0.0.1:9999, 12s)", srvCustom.Addr, srvCustom.ReadHeaderTimeout)
+		}
+	})
+}

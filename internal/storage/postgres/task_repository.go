@@ -25,14 +25,22 @@ type QueueStats struct {
 	OldestPendingAgeSeconds float64
 }
 
+const defaultDLQLimit = 50
+
 type TaskRepository struct {
-	db      *sql.DB
-	metrics Metrics
-	logger  *slog.Logger
+	db              *sql.DB
+	metrics         Metrics
+	logger          *slog.Logger
+	defaultDLQLimit int
+	maxAttempts     int
 }
 
 func NewTaskRepository(db *sql.DB) *TaskRepository {
-	return &TaskRepository{db: db}
+	return &TaskRepository{
+		db:              db,
+		defaultDLQLimit: defaultDLQLimit,
+		maxAttempts:     task.DefaultMaxAttempts,
+	}
 }
 
 func (r *TaskRepository) WithMetrics(m Metrics) *TaskRepository {
@@ -43,6 +51,36 @@ func (r *TaskRepository) WithMetrics(m Metrics) *TaskRepository {
 func (r *TaskRepository) WithLogger(l *slog.Logger) *TaskRepository {
 	r.logger = l
 	return r
+}
+
+// WithDefaultDLQLimit sets the fallback page limit used by ListFailed when limit <= 0.
+func (r *TaskRepository) WithDefaultDLQLimit(limit int) *TaskRepository {
+	if limit > 0 {
+		r.defaultDLQLimit = limit
+	}
+	return r
+}
+
+// WithMaxAttempts sets the maximum attempts threshold used when reclaiming expired leases.
+func (r *TaskRepository) WithMaxAttempts(maxAttempts int) *TaskRepository {
+	if maxAttempts > 0 {
+		r.maxAttempts = maxAttempts
+	}
+	return r
+}
+
+func (r *TaskRepository) effectiveDefaultDLQLimit() int {
+	if r.defaultDLQLimit > 0 {
+		return r.defaultDLQLimit
+	}
+	return defaultDLQLimit
+}
+
+func (r *TaskRepository) effectiveMaxAttempts() int {
+	if r.maxAttempts > 0 {
+		return r.maxAttempts
+	}
+	return task.DefaultMaxAttempts
 }
 
 func (r *TaskRepository) log() *slog.Logger {
@@ -211,7 +249,7 @@ func (r *TaskRepository) GetByID(ctx context.Context, id string) (task.Task, err
 
 func (r *TaskRepository) ListFailed(ctx context.Context, limit, offset int) ([]task.Task, error) {
 	if limit <= 0 {
-		limit = 50
+		limit = r.effectiveDefaultDLQLimit()
 	}
 	if offset < 0 {
 		offset = 0
@@ -397,7 +435,7 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 		`,
 		workerID,
 		leaseSeconds,
-		task.DefaultMaxAttempts,
+		r.effectiveMaxAttempts(),
 	)
 	if err != nil {
 		return task.Task{}, false, fmt.Errorf("claim task: %w", err)

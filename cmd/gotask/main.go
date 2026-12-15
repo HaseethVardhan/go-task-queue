@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/HaseethVardhan/go-task-queue/internal/api"
+	"github.com/HaseethVardhan/go-task-queue/internal/config"
 	"github.com/HaseethVardhan/go-task-queue/internal/handler"
 	"github.com/HaseethVardhan/go-task-queue/internal/logging"
 	"github.com/HaseethVardhan/go-task-queue/internal/metrics"
@@ -25,10 +26,9 @@ import (
 )
 
 const (
-	workerCount            = 3
-	httpShutdownTimeout    = 5 * time.Second
-	metricsRefreshInterval = 5 * time.Second
-	metricsQueryTimeout    = 3 * time.Second
+	defaultHTTPShutdownTimeout    = 5 * time.Second
+	defaultMetricsRefreshInterval = 5 * time.Second
+	defaultMetricsQueryTimeout    = 3 * time.Second
 )
 
 type queueStatsProvider interface {
@@ -44,7 +44,13 @@ type shutdownHandler interface {
 }
 
 func main() {
-	logger := logging.New(os.Stdout)
+	cfg, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "load config: %v\n", err)
+		os.Exit(1)
+	}
+
+	logger := logging.NewWithLevel(os.Stdout, cfg.LogLevel)
 	slog.SetDefault(logger)
 
 	signalCtx, stop := signal.NotifyContext(
@@ -54,14 +60,13 @@ func main() {
 	)
 	defer stop()
 
-	dbURL := os.Getenv("DATABASE_URL")
-	if dbURL == "" {
+	if cfg.DatabaseURL == "" {
 		fmt.Fprintln(os.Stderr, "DATABASE_URL environment variable is required")
 		os.Exit(1)
 	}
 
-	dbCtx, cancel := context.WithTimeout(signalCtx, 5*time.Second)
-	db, err := postgres.Open(dbCtx, dbURL)
+	dbCtx, cancel := context.WithTimeout(signalCtx, cfg.DBConnectTimeout)
+	db, err := postgres.OpenWithConfig(dbCtx, cfg.DatabaseURL, cfg.DBPoolConfig())
 	cancel()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "connect to database: %v\n", err)
@@ -69,7 +74,11 @@ func main() {
 	}
 
 	collector := metrics.New()
-	repo := postgres.NewTaskRepository(db).WithMetrics(collector).WithLogger(logger)
+	repo := postgres.NewTaskRepository(db).
+		WithMetrics(collector).
+		WithLogger(logger).
+		WithDefaultDLQLimit(cfg.DLQDefaultLimit).
+		WithMaxAttempts(cfg.RetryMaxAttempts)
 
 	registry := handler.NewRegistry()
 
@@ -82,10 +91,16 @@ func main() {
 	mux := http.NewServeMux()
 
 	taskService := service.NewTaskService(repo).WithMetrics(collector).WithLogger(logger)
-	apiHandler := api.NewHandler(taskService, repo).WithMetricsHandler(collector.Handler())
+	apiHandler := api.NewHandler(taskService, repo).
+		WithMetricsHandler(collector.Handler()).
+		WithMaxRequestBodyBytes(cfg.MaxRequestBodyBytes).
+		WithDLQLimits(cfg.DLQDefaultLimit, cfg.DLQMaxLimit)
 	apiHandler.RegisterRoutes(mux)
 
-	server := api.NewServer(mux)
+	server := api.NewServerWithConfig(mux, api.ServerConfig{
+		Addr:              cfg.ServerAddr,
+		ReadHeaderTimeout: cfg.ServerReadHeaderTimeout,
+	})
 	ln, err := net.Listen("tcp", server.Addr)
 	if err != nil {
 		_ = db.Close()
@@ -93,9 +108,19 @@ func main() {
 		os.Exit(1)
 	}
 
-	workers := make([]*worker.Worker, 0, workerCount)
-	for id := 1; id <= workerCount; id++ {
-		workers = append(workers, worker.New(id, repo, registry).WithMetrics(collector).WithLogger(logger))
+	retryPolicy := cfg.RetryPolicy()
+	workers := make([]*worker.Worker, 0, cfg.WorkerCount)
+	for id := 1; id <= cfg.WorkerCount; id++ {
+		workers = append(workers, worker.New(id, repo, registry).
+			WithMetrics(collector).
+			WithLogger(logger).
+			WithRetryPolicy(retryPolicy).
+			WithLeaseConfig(cfg.TaskLeaseDuration, cfg.WorkerHeartbeatInterval).
+			WithShutdownTimeout(cfg.WorkerShutdownTimeout).
+			WithFinalizeTimeout(cfg.WorkerFinalizeTimeout).
+			WithForceExitGrace(cfg.WorkerForceExitGrace).
+			WithPollIntervals(cfg.WorkerPollInterval, cfg.WorkerErrorPollInterval),
+		)
 	}
 
 	exitCode := runLifecycle(
@@ -107,9 +132,10 @@ func main() {
 		apiHandler,
 		workers,
 		func(workerCtx context.Context) {
-			runQueueMetricsRefresher(workerCtx, repo, collector, metricsRefreshInterval)
+			runQueueMetricsRefresher(workerCtx, repo, collector, cfg.MetricsRefreshInterval, cfg.MetricsQueryTimeout)
 		},
 		db,
+		cfg.HTTPShutdownTimeout,
 	)
 
 	if exitCode != 0 {
@@ -127,9 +153,13 @@ func runLifecycle(
 	workers []*worker.Worker,
 	refresher func(context.Context),
 	db io.Closer,
+	httpShutdownTimeout time.Duration,
 ) int {
 	if logger == nil {
 		logger = slog.Default()
+	}
+	if httpShutdownTimeout <= 0 {
+		httpShutdownTimeout = defaultHTTPShutdownTimeout
 	}
 
 	workerCtx, cancelWorkers := context.WithCancel(signalCtx)
@@ -215,9 +245,13 @@ func runQueueMetricsRefresher(
 	statsProvider queueStatsProvider,
 	collector queueMetricsUpdater,
 	interval time.Duration,
+	queryTimeout time.Duration,
 ) {
 	if interval <= 0 {
-		interval = metricsRefreshInterval
+		interval = defaultMetricsRefreshInterval
+	}
+	if queryTimeout <= 0 {
+		queryTimeout = defaultMetricsQueryTimeout
 	}
 
 	ticker := time.NewTicker(interval)
@@ -228,7 +262,7 @@ func runQueueMetricsRefresher(
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			queryCtx, cancel := context.WithTimeout(ctx, metricsQueryTimeout)
+			queryCtx, cancel := context.WithTimeout(ctx, queryTimeout)
 			stats, err := statsProvider.GetQueueStats(queryCtx)
 			cancel()
 			if err != nil {

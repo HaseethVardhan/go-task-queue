@@ -36,3 +36,41 @@ func TestNew_EmitsJSONStructuredLogs(t *testing.T) {
 		t.Errorf("task_type = %v, want email.send", entry[logging.FieldTaskType])
 	}
 }
+
+func TestParseLevelAndNewWithLevel(t *testing.T) {
+	tests := []struct {
+		raw  string
+		want slog.Level
+	}{
+		{raw: "debug", want: slog.LevelDebug},
+		{raw: "INFO", want: slog.LevelInfo},
+		{raw: "warn", want: slog.LevelWarn},
+		{raw: "warning", want: slog.LevelWarn},
+		{raw: " error ", want: slog.LevelError},
+	}
+
+	for _, tc := range tests {
+		got, err := logging.ParseLevel(tc.raw)
+		if err != nil {
+			t.Fatalf("ParseLevel(%q) error = %v", tc.raw, err)
+		}
+		if got != tc.want {
+			t.Errorf("ParseLevel(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	if _, err := logging.ParseLevel("verbose"); err == nil {
+		t.Fatal("ParseLevel(\"verbose\") expected error, got nil")
+	}
+
+	var buf bytes.Buffer
+	logger := logging.NewWithLevel(&buf, slog.LevelWarn)
+	logger.Info("ignored info")
+	if buf.Len() != 0 {
+		t.Fatalf("expected info log to be filtered at WARN level, got %q", buf.String())
+	}
+	logger.Warn("emitted warn")
+	if buf.Len() == 0 {
+		t.Fatal("expected warn log to be emitted at WARN level")
+	}
+}

@@ -1819,3 +1819,25 @@ func TestWorker_StructuredLogging(t *testing.T) {
 		}
 	})
 }
+
+func TestWorker_CustomTimeoutsAndPollIntervals(t *testing.T) {
+	repo := &mockTaskRepository{}
+	w, _ := newTestWorker(t, repo)
+
+	w.WithFinalizeTimeout(2*time.Second).
+		WithForceExitGrace(100*time.Millisecond).
+		WithPollIntervals(25*time.Millisecond, 50*time.Millisecond)
+
+	if w.finalizeTimeout() != 2*time.Second {
+		t.Errorf("finalizeTimeout() = %v, want 2s", w.finalizeTimeout())
+	}
+	if w.forceExitGrace() != 100*time.Millisecond {
+		t.Errorf("forceExitGrace() = %v, want 100ms", w.forceExitGrace())
+	}
+	if w.pollInterval() != 25*time.Millisecond {
+		t.Errorf("pollInterval() = %v, want 25ms", w.pollInterval())
+	}
+	if w.errorPollInterval() != 50*time.Millisecond {
+		t.Errorf("errorPollInterval() = %v, want 50ms", w.errorPollInterval())
+	}
+}

@@ -33,9 +33,11 @@ type TaskRepository interface {
 }
 
 const (
-	DefaultShutdownTimeout = 15 * time.Second
-	defaultFinalizeTimeout = 5 * time.Second
-	defaultForceExitGrace  = 250 * time.Millisecond
+	DefaultShutdownTimeout   = 15 * time.Second
+	defaultFinalizeTimeout   = 5 * time.Second
+	defaultForceExitGrace    = 250 * time.Millisecond
+	defaultPollInterval      = 100 * time.Millisecond
+	defaultErrorPollInterval = 1 * time.Second
 )
 
 type Worker struct {
@@ -47,6 +49,10 @@ type Worker struct {
 	LeaseDuration     time.Duration
 	HeartbeatInterval time.Duration
 	ShutdownTimeout   time.Duration
+	FinalizeTimeout   time.Duration
+	ForceExitGrace    time.Duration
+	PollInterval      time.Duration
+	ErrorPollInterval time.Duration
 	Metrics           Metrics
 	Logger            *slog.Logger
 }
@@ -68,6 +74,10 @@ func New(id int, repo TaskRepository, registry *handler.Registry) *Worker {
 		LeaseDuration:     task.DefaultLeaseDuration,
 		HeartbeatInterval: task.DefaultHeartbeatInterval,
 		ShutdownTimeout:   DefaultShutdownTimeout,
+		FinalizeTimeout:   defaultFinalizeTimeout,
+		ForceExitGrace:    defaultForceExitGrace,
+		PollInterval:      defaultPollInterval,
+		ErrorPollInterval: defaultErrorPollInterval,
 	}
 }
 
@@ -89,6 +99,25 @@ func (w *Worker) WithLeaseConfig(leaseDuration, heartbeatInterval time.Duration)
 
 func (w *Worker) WithShutdownTimeout(timeout time.Duration) *Worker {
 	w.ShutdownTimeout = timeout
+	return w
+}
+
+// WithFinalizeTimeout sets the timeout used when finalizing task status updates in storage.
+func (w *Worker) WithFinalizeTimeout(timeout time.Duration) *Worker {
+	w.FinalizeTimeout = timeout
+	return w
+}
+
+// WithForceExitGrace sets the grace period after cancelling a task during shutdown timeout.
+func (w *Worker) WithForceExitGrace(grace time.Duration) *Worker {
+	w.ForceExitGrace = grace
+	return w
+}
+
+// WithPollIntervals sets the idle and error poll sleep durations for the worker loop.
+func (w *Worker) WithPollIntervals(pollInterval, errorPollInterval time.Duration) *Worker {
+	w.PollInterval = pollInterval
+	w.ErrorPollInterval = errorPollInterval
 	return w
 }
 
@@ -137,6 +166,34 @@ func (w *Worker) shutdownTimeout() time.Duration {
 	return DefaultShutdownTimeout
 }
 
+func (w *Worker) finalizeTimeout() time.Duration {
+	if w.FinalizeTimeout > 0 {
+		return w.FinalizeTimeout
+	}
+	return defaultFinalizeTimeout
+}
+
+func (w *Worker) forceExitGrace() time.Duration {
+	if w.ForceExitGrace > 0 {
+		return w.ForceExitGrace
+	}
+	return defaultForceExitGrace
+}
+
+func (w *Worker) pollInterval() time.Duration {
+	if w.PollInterval > 0 {
+		return w.PollInterval
+	}
+	return defaultPollInterval
+}
+
+func (w *Worker) errorPollInterval() time.Duration {
+	if w.ErrorPollInterval > 0 {
+		return w.ErrorPollInterval
+	}
+	return defaultErrorPollInterval
+}
+
 func generateWorkerID(id int) string {
 	var b [4]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -159,14 +216,14 @@ func (w *Worker) Start(ctx context.Context) {
 				return
 			}
 
-			if !sleep(ctx, time.Second) {
+			if !sleep(ctx, w.errorPollInterval()) {
 				return
 			}
 			continue
 		}
 
 		if !ok {
-			if !sleep(ctx, 100*time.Millisecond) {
+			if !sleep(ctx, w.pollInterval()) {
 				return
 			}
 			continue
@@ -201,7 +258,7 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 
 	h, err := w.Registry.Get(t.Type)
 	if err != nil {
-		finalizeCtx, cancelFinalize := context.WithTimeout(context.Background(), defaultFinalizeTimeout)
+		finalizeCtx, cancelFinalize := context.WithTimeout(context.Background(), w.finalizeTimeout())
 		defer cancelFinalize()
 		w.failTask(finalizeCtx, t, workerID, fencingToken, attempt, err)
 		return
@@ -249,7 +306,7 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 			stopHB()
 			<-hbDone
 
-			grace := time.NewTimer(defaultForceExitGrace)
+			grace := time.NewTimer(w.forceExitGrace())
 			select {
 			case <-resCh:
 				grace.Stop()
@@ -278,7 +335,7 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 		return
 	}
 
-	finalizeCtx, cancelFinalize := context.WithTimeout(context.Background(), defaultFinalizeTimeout)
+	finalizeCtx, cancelFinalize := context.WithTimeout(context.Background(), w.finalizeTimeout())
 	defer cancelFinalize()
 
 	if handlerErr != nil {
