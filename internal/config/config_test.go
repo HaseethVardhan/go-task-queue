@@ -69,6 +69,7 @@ func TestLoadFromLookup_OverridesAllValues(t *testing.T) {
 		"RETRY_MAX_DELAY":            "30s",
 		"METRICS_REFRESH_INTERVAL":   "10s",
 		"METRICS_QUERY_TIMEOUT":      "4s",
+		"CPU_HASH_DURATION":          "250ms",
 	}
 
 	cfg, err := LoadFromLookup(mapLookup(env))
@@ -121,6 +122,9 @@ func TestLoadFromLookup_OverridesAllValues(t *testing.T) {
 	if cfg.MetricsRefreshInterval != 10*time.Second || cfg.MetricsQueryTimeout != 4*time.Second {
 		t.Errorf("metrics = (%v, %v), want (10s, 4s)", cfg.MetricsRefreshInterval, cfg.MetricsQueryTimeout)
 	}
+	if cfg.CPUHashDuration != 250*time.Millisecond {
+		t.Errorf("CPUHashDuration = %v, want 250ms", cfg.CPUHashDuration)
+	}
 
 	pool := cfg.DBPoolConfig()
 	if pool.MaxOpenConns != 40 || pool.MaxIdleConns != 10 || pool.ConnMaxLifetime != time.Hour {
@@ -149,6 +153,7 @@ func TestLoadFromLookup_InvalidValues(t *testing.T) {
 		{name: "heartbeat >= lease duration", env: map[string]string{"TASK_LEASE_DURATION": "10s", "WORKER_HEARTBEAT_INTERVAL": "10s"}},
 		{name: "retry max delay < base delay", env: map[string]string{"RETRY_BASE_DELAY": "2s", "RETRY_MAX_DELAY": "1s"}},
 		{name: "non-positive metrics interval", env: map[string]string{"METRICS_REFRESH_INTERVAL": "0s"}},
+		{name: "non-positive cpu hash duration", env: map[string]string{"CPU_HASH_DURATION": "0s"}},
 	}
 
 	for _, tc := range tests {

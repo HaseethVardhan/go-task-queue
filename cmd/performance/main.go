@@ -40,6 +40,7 @@ const (
 type config struct {
 	tasks        int
 	baseURL      string
+	taskType     string
 	concurrency  int
 	pollInterval time.Duration
 }
@@ -92,6 +93,7 @@ func parseFlags(args []string, errOut io.Writer) (config, error) {
 
 	tasks := fs.Int("tasks", defaultTaskCount, "number of tasks to submit")
 	rawURL := fs.String("url", defaultGoTaskURL, "GoTask base URL")
+	taskType := fs.String("type", defaultTaskType, "task type to submit")
 
 	if err := fs.Parse(args); err != nil {
 		return config{}, err
@@ -106,9 +108,15 @@ func parseFlags(args []string, errOut io.Writer) (config, error) {
 		return config{}, err
 	}
 
+	trimmedType := strings.TrimSpace(*taskType)
+	if trimmedType == "" {
+		return config{}, errors.New("-type cannot be empty")
+	}
+
 	return config{
 		tasks:        *tasks,
 		baseURL:      baseURL,
+		taskType:     trimmedType,
 		concurrency:  defaultMaxConcurrency,
 		pollInterval: defaultPollInterval,
 	}, nil
@@ -150,7 +158,7 @@ func runBenchmark(ctx context.Context, client *http.Client, cfg config) (results
 
 	start := time.Now()
 
-	taskIDs, err := submitTasks(ctx, client, cfg.baseURL, runID, cfg.tasks, cfg.concurrency)
+	taskIDs, err := submitTasks(ctx, client, cfg.baseURL, cfg.taskType, runID, cfg.tasks, cfg.concurrency)
 	if err != nil {
 		return results{}, fmt.Errorf("submit tasks: %w", err)
 	}
@@ -175,15 +183,19 @@ func submitTasks(
 	ctx context.Context,
 	client *http.Client,
 	baseURL string,
+	taskType string,
 	runID string,
 	count int,
 	concurrency int,
 ) ([]string, error) {
+	if taskType == "" {
+		taskType = defaultTaskType
+	}
 	payloadBytes, err := json.Marshal(struct {
 		Type    string          `json:"type"`
 		Payload json.RawMessage `json:"payload"`
 	}{
-		Type:    defaultTaskType,
+		Type:    taskType,
 		Payload: json.RawMessage(`{}`),
 	})
 	if err != nil {

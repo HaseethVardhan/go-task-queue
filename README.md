@@ -79,7 +79,7 @@ curl -i -X POST http://localhost:8080/tasks \
 | `GET` | `/metrics` | Prometheus metrics endpoint |
 | `GET` | `/health` | Health check (`{"status":"ok"}`) |
 
-Built-in simulated task types (`internal/simulation`): `email.send`, `report.generate`, and `image.process`.
+Built-in simulated task types (`internal/simulation`): `email.send`, `report.generate`, `image.process`, and `hash.sha256` (CPU-bound SHA-256 hashing for `CPU_HASH_DURATION`, default `100ms`).
 
 ## Testing & Benchmark
 
@@ -90,6 +90,7 @@ task test-race
 
 # Run the built-in load benchmark against a running server
 go run ./cmd/performance/ -tasks 5000 -url http://localhost:8080
+go run ./cmd/performance/ -tasks 1000 -type hash.sha256 -url http://localhost:8080
 ```
 
 ## Project Structure
@@ -108,7 +109,7 @@ internal/
   metrics/         # Prometheus collector & /metrics handler
   queue/           # Standalone bounded in-memory FIFO queue
   service/         # Task submission orchestration
-  simulation/      # Simulated email.send, report.generate, image.process handlers
+  simulation/      # Simulated email.send, report.generate, image.process, hash.sha256 handlers
   storage/postgres/ # PostgreSQL pool, task claiming, leases, DLQ, and stats
   task/            # Task model, status constants, error types, retry backoff policy
   worker/          # Poll loop, panic recovery, lease heartbeat, graceful drain

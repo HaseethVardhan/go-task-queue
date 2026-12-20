@@ -27,6 +27,10 @@ type config struct {
 	IdempotencyKey     *string  `json:"idempotencyKey"`
 }
 
+type Options struct {
+	CPUHashDuration time.Duration
+}
+
 type simulation struct {
 	name          string
 	minMs         int
@@ -36,6 +40,12 @@ type simulation struct {
 }
 
 func RegisterHandlers(registry *handler.Registry, emailRecorder EmailDeliveryRecorder) error {
+	return RegisterHandlersWithOptions(registry, emailRecorder, Options{
+		CPUHashDuration: DefaultCPUHashDuration,
+	})
+}
+
+func RegisterHandlersWithOptions(registry *handler.Registry, emailRecorder EmailDeliveryRecorder, opts Options) error {
 	handlers := []struct {
 		taskType string
 		handler  handler.Handler
@@ -75,6 +85,10 @@ func RegisterHandlers(registry *handler.Registry, emailRecorder EmailDeliveryRec
 					"generating thumbnail",
 				},
 			}.Handle,
+		},
+		{
+			taskType: TaskTypeHashSHA256,
+			handler:  NewCPUHashHandler(opts.CPUHashDuration),
 		},
 	}
 

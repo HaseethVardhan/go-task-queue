@@ -48,6 +48,9 @@ type Config struct {
 	// Metrics Refresher
 	MetricsRefreshInterval time.Duration
 	MetricsQueryTimeout    time.Duration
+
+	// Simulation
+	CPUHashDuration time.Duration
 }
 
 // Default returns a Config populated with safe default values.
@@ -80,6 +83,8 @@ func Default() Config {
 
 		MetricsRefreshInterval: 5 * time.Second,
 		MetricsQueryTimeout:    3 * time.Second,
+
+		CPUHashDuration: 100 * time.Millisecond,
 	}
 }
 
@@ -175,6 +180,9 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	if err := parseDuration(lookup, "METRICS_QUERY_TIMEOUT", &cfg.MetricsQueryTimeout); err != nil {
 		return Config{}, err
 	}
+	if err := parseDuration(lookup, "CPU_HASH_DURATION", &cfg.CPUHashDuration); err != nil {
+		return Config{}, err
+	}
 
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -262,6 +270,9 @@ func (c Config) Validate() error {
 	}
 	if c.MetricsQueryTimeout <= 0 {
 		return fmt.Errorf("METRICS_QUERY_TIMEOUT must be greater than 0")
+	}
+	if c.CPUHashDuration <= 0 {
+		return fmt.Errorf("CPU_HASH_DURATION must be greater than 0")
 	}
 
 	return nil

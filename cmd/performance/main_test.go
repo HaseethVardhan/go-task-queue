@@ -30,7 +30,7 @@ func TestParseFlags(t *testing.T) {
 	})
 
 	t.Run("custom valid flags strip trailing slash", func(t *testing.T) {
-		cfg, err := parseFlags([]string{"-tasks", "250", "-url", "http://127.0.0.1:9090/"}, io.Discard)
+		cfg, err := parseFlags([]string{"-tasks", "250", "-url", "http://127.0.0.1:9090/", "-type", "hash.sha256"}, io.Discard)
 		if err != nil {
 			t.Fatalf("parseFlags() error = %v", err)
 		}
@@ -39,6 +39,9 @@ func TestParseFlags(t *testing.T) {
 		}
 		if cfg.baseURL != "http://127.0.0.1:9090" {
 			t.Errorf("baseURL = %q, want http://127.0.0.1:9090", cfg.baseURL)
+		}
+		if cfg.taskType != "hash.sha256" {
+			t.Errorf("taskType = %q, want hash.sha256", cfg.taskType)
 		}
 	})
 
@@ -49,6 +52,7 @@ func TestParseFlags(t *testing.T) {
 		{name: "zero tasks", args: []string{"-tasks", "0"}},
 		{name: "negative tasks", args: []string{"-tasks", "-3"}},
 		{name: "empty url", args: []string{"-url", ""}},
+		{name: "empty type", args: []string{"-type", "   "}},
 		{name: "missing scheme", args: []string{"-url", "localhost:8080"}},
 		{name: "unsupported scheme", args: []string{"-url", "ftp://localhost:8080"}},
 		{name: "query string in base url", args: []string{"-url", "http://localhost:8080?foo=bar"}},

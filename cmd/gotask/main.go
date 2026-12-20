@@ -82,7 +82,9 @@ func main() {
 
 	registry := handler.NewRegistry()
 
-	if err := simulation.RegisterHandlers(registry, repo); err != nil {
+	if err := simulation.RegisterHandlersWithOptions(registry, repo, simulation.Options{
+		CPUHashDuration: cfg.CPUHashDuration,
+	}); err != nil {
 		_ = db.Close()
 		fmt.Fprintf(os.Stderr, "register simulation handlers: %v\n", err)
 		os.Exit(1)
