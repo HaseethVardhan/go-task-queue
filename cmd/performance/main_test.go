@@ -588,21 +588,16 @@ func TestPrintResults(t *testing.T) {
 			"Tasks submitted:           1000",
 			"Tasks completed:           990",
 			"Tasks failed:              10",
-			"Retried tasks:             85 (retry attempts: 120, total attempts: 1120)",
+			"Retried tasks:             85 (retries: 120)",
 			"Burst submission time:     0.42 seconds",
 			"Sustained submission time: 10.00 seconds",
-			"Sustained submission rate: 99.50 tasks/sec achieved (target: 100.00 tasks/sec)",
-			"Sustained schedule lag:    avg 1.00 ms, p95 4.00 ms, max 9.00 ms",
-			"Server execution span:     20.00 seconds (first created_at to last completed_at)",
-			"Total wall time:           20.50 seconds (from submission start until drain confirmed)",
-			"Throughput (goodput):      49.50 completed/sec (failed: 0.50/sec)",
-			"Attempt throughput:        56.00 attempts/sec",
-			"Submission latency:        avg 2.00 ms, p50 1.50 ms, p95 5.00 ms, p99 8.00 ms",
-			"Queue sojourn latency:     avg 150.00 ms, p50 120.00 ms, p95 420.00 ms, p99 890.00 ms, max 1200.00 ms",
-			"Handler execution latency: avg 80.00 ms, p95 150.00 ms, p99 220.00 ms (server histogram)",
-			"Server metrics delta:      submitted=1000 completed=990 failed=10 retried=120 lease_recoveries=0",
-			"CPU utilization:           72.50% avg, 90.00% peak (2.90 avg / 3.60 peak cores; server GOMAXPROCS=4)",
-			"Memory utilization:        48.00 MiB avg (time-weighted), 64.00 MiB peak (RSS)",
+			"Total execution time:      20.00 seconds",
+			"Throughput:                49.50 tasks/sec",
+			"Avg latency:               150.00 ms",
+			"P95 latency:               420.00 ms",
+			"P99 latency:               890.00 ms",
+			"CPU utilization:           72.50% (peak: 90.00%)",
+			"Memory utilization:        48.00 MiB (peak: 64.00 MiB)",
 		}
 		lastIdx := -1
 		for _, want := range expectedOrder {
@@ -628,8 +623,10 @@ func TestPrintResults(t *testing.T) {
 
 		out := buf.String()
 		for _, want := range []string{
-			"Throughput (goodput):      0.00 completed/sec",
-			"Queue sojourn latency:     N/A",
+			"Throughput:                0.00 tasks/sec",
+			"Avg latency:               N/A",
+			"P95 latency:               N/A",
+			"P99 latency:               N/A",
 			"CPU utilization:           N/A",
 			"Memory utilization:        N/A",
 		} {

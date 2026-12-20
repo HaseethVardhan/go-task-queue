@@ -1803,19 +1803,14 @@ func runBounded(ctx context.Context, total, concurrency int, fn func(context.Con
 }
 
 func printResults(out io.Writer, res results) {
-	throughputDur := res.serverExecutionTime
-	if throughputDur <= 0 {
-		throughputDur = res.totalTime
+	execDur := res.serverExecutionTime
+	if execDur <= 0 {
+		execDur = res.totalTime
 	}
 
-	goodput := 0.0
-	failRate := 0.0
-	attemptRate := 0.0
-	if throughputDur > 0 {
-		secs := throughputDur.Seconds()
-		goodput = float64(res.completed) / secs
-		failRate = float64(res.failed) / secs
-		attemptRate = float64(res.totalAttempts) / secs
+	throughput := 0.0
+	if execDur > 0 {
+		throughput = float64(res.completed) / execDur.Seconds()
 	}
 
 	const mib = 1024 * 1024
@@ -1828,88 +1823,36 @@ func printResults(out io.Writer, res results) {
 	fmt.Fprintf(out, "Tasks submitted:           %d\n", res.submitted)
 	fmt.Fprintf(out, "Tasks completed:           %d\n", res.completed)
 	fmt.Fprintf(out, "Tasks failed:              %d\n", res.failed)
-	fmt.Fprintf(out, "Retried tasks:             %d (retry attempts: %d, total attempts: %d)\n", res.retriedTasks, res.totalRetryAttempts, res.totalAttempts)
+	fmt.Fprintf(out, "Retried tasks:             %d (retries: %d)\n", res.retriedTasks, res.totalRetryAttempts)
 	fmt.Fprintf(out, "Burst submission time:     %.2f seconds\n", res.burstSubmissionTime.Seconds())
 	fmt.Fprintf(out, "Sustained submission time: %.2f seconds\n", res.sustainedSubmissionTime.Seconds())
-	if res.sustainedTargetRate > 0 {
-		fmt.Fprintf(out, "Sustained submission rate: %.2f tasks/sec achieved (target: %.2f tasks/sec)\n", res.sustainedAchievedRate, res.sustainedTargetRate)
-	}
-	if res.hasScheduleLag {
-		fmt.Fprintf(out, "Sustained schedule lag:    avg %.2f ms, p95 %.2f ms, max %.2f ms\n", ms(res.avgScheduleLag), ms(res.p95ScheduleLag), ms(res.maxScheduleLag))
-	}
-	if res.serverExecutionTime > 0 {
-		fmt.Fprintf(out, "Server execution span:     %.2f seconds (first created_at to last completed_at)\n", res.serverExecutionTime.Seconds())
-	}
-	fmt.Fprintf(out, "Total wall time:           %.2f seconds (from submission start until drain confirmed)\n", res.totalTime.Seconds())
-	if res.failed > 0 {
-		fmt.Fprintf(out, "Throughput (goodput):      %.2f completed/sec (failed: %.2f/sec)\n", goodput, failRate)
-	} else {
-		fmt.Fprintf(out, "Throughput (goodput):      %.2f completed/sec\n", goodput)
-	}
-	if res.totalAttempts > res.completed+res.failed && attemptRate > 0 {
-		fmt.Fprintf(out, "Attempt throughput:        %.2f attempts/sec\n", attemptRate)
-	}
-
-	if res.hasSubmitLatency {
-		fmt.Fprintf(out, "Submission latency:        avg %.2f ms, p50 %.2f ms, p95 %.2f ms, p99 %.2f ms\n",
-			ms(res.submitLatency.avg), ms(res.submitLatency.p50), ms(res.submitLatency.p95), ms(res.submitLatency.p99))
-	}
+	fmt.Fprintf(out, "Total execution time:      %.2f seconds\n", execDur.Seconds())
+	fmt.Fprintf(out, "Throughput:                %.2f tasks/sec\n", throughput)
 
 	if res.hasLatency {
-		fmt.Fprintf(out, "Queue sojourn latency:     avg %.2f ms, p50 %.2f ms, p95 %.2f ms, p99 %.2f ms, max %.2f ms\n",
-			ms(res.latency.avg), ms(res.latency.p50), ms(res.latency.p95), ms(res.latency.p99), ms(res.latency.max))
-		if res.failed > 0 {
-			if res.hasCompletedLatency {
-				fmt.Fprintf(out, "  Completed tasks:         avg %.2f ms, p95 %.2f ms, p99 %.2f ms\n",
-					ms(res.completedLatency.avg), ms(res.completedLatency.p95), ms(res.completedLatency.p99))
-			}
-			if res.hasFailedLatency {
-				fmt.Fprintf(out, "  Failed tasks:            avg %.2f ms, p95 %.2f ms, p99 %.2f ms\n",
-					ms(res.failedLatency.avg), ms(res.failedLatency.p95), ms(res.failedLatency.p99))
-			}
-		}
-		if res.hasBurstLatency {
-			fmt.Fprintf(out, "  Burst phase:             avg %.2f ms, p95 %.2f ms, p99 %.2f ms\n",
-				ms(res.burstLatency.avg), ms(res.burstLatency.p95), ms(res.burstLatency.p99))
-		}
-		if res.hasSustainedLatency {
-			fmt.Fprintf(out, "  Sustained phase:         avg %.2f ms, p95 %.2f ms, p99 %.2f ms\n",
-				ms(res.sustainedLatency.avg), ms(res.sustainedLatency.p95), ms(res.sustainedLatency.p99))
-		}
+		fmt.Fprintf(out, "Avg latency:               %.2f ms\n", ms(res.latency.avg))
+		fmt.Fprintf(out, "P95 latency:               %.2f ms\n", ms(res.latency.p95))
+		fmt.Fprintf(out, "P99 latency:               %.2f ms\n", ms(res.latency.p99))
 	} else if res.hasObservedLatency {
-		fmt.Fprintf(out, "Observed latency (approx): avg %.2f ms, p50 %.2f ms, p95 %.2f ms, p99 %.2f ms (poll-bounded)\n",
-			ms(res.observedLatency.avg), ms(res.observedLatency.p50), ms(res.observedLatency.p95), ms(res.observedLatency.p99))
+		fmt.Fprintf(out, "Avg latency:               %.2f ms\n", ms(res.observedLatency.avg))
+		fmt.Fprintf(out, "P95 latency:               %.2f ms\n", ms(res.observedLatency.p95))
+		fmt.Fprintf(out, "P99 latency:               %.2f ms\n", ms(res.observedLatency.p99))
 	} else {
-		fmt.Fprintln(out, "Queue sojourn latency:     N/A")
-	}
-
-	if res.hasExecLatency {
-		fmt.Fprintf(out, "Handler execution latency: avg %.2f ms, p95 %.2f ms, p99 %.2f ms (server histogram)\n",
-			ms(res.execAvgLatency), ms(res.execP95Latency), ms(res.execP99Latency))
-	}
-
-	if res.hasServerMetrics {
-		fmt.Fprintf(out, "Server metrics delta:      submitted=%.0f completed=%.0f failed=%.0f retried=%.0f lease_recoveries=%.0f\n",
-			res.serverSubmittedDelta, res.serverCompletedDelta, res.serverFailedDelta, res.serverRetriedDelta, res.serverLeaseRecoveriesDelta)
+		fmt.Fprintln(out, "Avg latency:               N/A")
+		fmt.Fprintln(out, "P95 latency:               N/A")
+		fmt.Fprintln(out, "P99 latency:               N/A")
 	}
 
 	if res.hasCPU {
-		fmt.Fprintf(out, "CPU utilization:           %.2f%% avg, %.2f%% peak (%.2f avg / %.2f peak cores; server GOMAXPROCS=%d)\n",
-			res.cpuUtilizationPct, res.peakCPUUtilizationPct, res.avgCPUCores, res.peakCPUCores, res.cpuGomaxprocs)
+		fmt.Fprintf(out, "CPU utilization:           %.2f%% (peak: %.2f%%)\n", res.cpuUtilizationPct, res.peakCPUUtilizationPct)
 	} else if res.hasCPUCores {
-		fmt.Fprintf(out, "CPU usage:                 %.2f avg / %.2f peak cores (server GOMAXPROCS unknown; %% N/A)\n",
-			res.avgCPUCores, res.peakCPUCores)
+		fmt.Fprintf(out, "CPU utilization:           %.2f cores (peak: %.2f cores)\n", res.avgCPUCores, res.peakCPUCores)
 	} else {
 		fmt.Fprintln(out, "CPU utilization:           N/A")
 	}
 
 	if res.hasMemory {
-		label := res.memMetricLabel
-		if label == "" {
-			label = "RSS"
-		}
-		fmt.Fprintf(out, "Memory utilization:        %.2f MiB avg (time-weighted), %.2f MiB peak (%s)\n",
-			res.avgMemoryBytes/mib, res.peakMemoryBytes/mib, label)
+		fmt.Fprintf(out, "Memory utilization:        %.2f MiB (peak: %.2f MiB)\n", res.avgMemoryBytes/mib, res.peakMemoryBytes/mib)
 	} else {
 		fmt.Fprintln(out, "Memory utilization:        N/A")
 	}
