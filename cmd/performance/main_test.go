@@ -594,6 +594,7 @@ func TestPrintResults(t *testing.T) {
 			"Total execution time:      20.00 seconds",
 			"Throughput:                49.50 tasks/sec",
 			"Avg latency:               150.00 ms",
+			"P50 latency:               120.00 ms",
 			"P95 latency:               420.00 ms",
 			"P99 latency:               890.00 ms",
 			"CPU utilization:           72.50% (peak: 90.00%)",
@@ -899,5 +900,262 @@ func TestSubmitSustainedTasks_TracksScheduleLagUnderBackpressure(t *testing.T) {
 	lastLag := tasks[4].submittedAt.Sub(tasks[4].scheduledAt)
 	if lastLag < 60*time.Millisecond {
 		t.Errorf("expected schedule lag >= 60ms under backpressure, got %v", lastLag)
+	}
+}
+
+func TestParseAndComputeDBStatsAndOpLatencies(t *testing.T) {
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	startBody := strings.Join([]string{
+		`go_sql_max_open_connections{db_name="gotask"} 25`,
+		`go_sql_open_connections{db_name="gotask"} 5`,
+		`go_sql_in_use_connections{db_name="gotask"} 0`,
+		`go_sql_idle_connections{db_name="gotask"} 5`,
+		`go_sql_wait_count_total{db_name="gotask"} 2`,
+		`go_sql_wait_duration_seconds_total{db_name="gotask"} 0.01`,
+		`go_sql_max_idle_closed_total{db_name="gotask"} 1`,
+		`go_sql_max_idle_time_closed_total{db_name="gotask"} 0`,
+		`go_sql_max_lifetime_closed_total{db_name="gotask"} 0`,
+		`pg_stat_activity_sessions{state="idle",wait_event="ClientRead",wait_event_type="Client"} 5`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="conn_acquire",le="0.0001"} 10`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="conn_acquire",le="+Inf"} 10`,
+		`db_operation_duration_seconds_sum{operation="create_or_get",phase="conn_acquire"} 0.0002`,
+		`db_operation_duration_seconds_count{operation="create_or_get",phase="conn_acquire"} 10`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="query_exec",le="0.001"} 10`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="query_exec",le="+Inf"} 10`,
+		`db_operation_duration_seconds_sum{operation="create_or_get",phase="query_exec"} 0.0048`,
+		`db_operation_duration_seconds_count{operation="create_or_get",phase="query_exec"} 10`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="total",le="0.001"} 10`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="total",le="0.005"} 10`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="total",le="+Inf"} 10`,
+		`db_operation_duration_seconds_sum{operation="create_or_get",phase="total"} 0.005`,
+		`db_operation_duration_seconds_count{operation="create_or_get",phase="total"} 10`,
+	}, "\n")
+
+	midBody := strings.Join([]string{
+		`go_sql_max_open_connections{db_name="gotask"} 25`,
+		`go_sql_open_connections{db_name="gotask"} 25`,
+		`go_sql_in_use_connections{db_name="gotask"} 25`,
+		`go_sql_idle_connections{db_name="gotask"} 0`,
+		`go_sql_wait_count_total{db_name="gotask"} 12`,
+		`go_sql_wait_duration_seconds_total{db_name="gotask"} 0.21`,
+		`go_sql_max_idle_closed_total{db_name="gotask"} 1`,
+		`go_sql_max_idle_time_closed_total{db_name="gotask"} 0`,
+		`go_sql_max_lifetime_closed_total{db_name="gotask"} 0`,
+		`pg_stat_activity_sessions{state="active",wait_event="",wait_event_type=""} 18`,
+		`pg_stat_activity_sessions{state="active",wait_event="tuple",wait_event_type="Lock"} 3`,
+		`pg_stat_activity_sessions{state="active",wait_event="WALSync",wait_event_type="IO"} 4`,
+	}, "\n")
+
+	endBody := strings.Join([]string{
+		`go_sql_max_open_connections{db_name="gotask"} 25`,
+		`go_sql_open_connections{db_name="gotask"} 15`,
+		`go_sql_in_use_connections{db_name="gotask"} 10`,
+		`go_sql_idle_connections{db_name="gotask"} 5`,
+		`go_sql_wait_count_total{db_name="gotask"} 14`,
+		`go_sql_wait_duration_seconds_total{db_name="gotask"} 0.25`,
+		`go_sql_max_idle_closed_total{db_name="gotask"} 4`,
+		`go_sql_max_idle_time_closed_total{db_name="gotask"} 0`,
+		`go_sql_max_lifetime_closed_total{db_name="gotask"} 1`,
+		`pg_stat_activity_sessions{state="active",wait_event="",wait_event_type=""} 9`,
+		`pg_stat_activity_sessions{state="active",wait_event="WALSync",wait_event_type="IO"} 1`,
+		`pg_stat_activity_sessions{state="idle",wait_event="ClientRead",wait_event_type="Client"} 5`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="conn_acquire",le="0.0001"} 60`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="conn_acquire",le="0.001"} 110`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="conn_acquire",le="+Inf"} 110`,
+		`db_operation_duration_seconds_sum{operation="create_or_get",phase="conn_acquire"} 0.0102`,
+		`db_operation_duration_seconds_count{operation="create_or_get",phase="conn_acquire"} 110`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="query_exec",le="0.001"} 60`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="query_exec",le="0.005"} 110`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="query_exec",le="+Inf"} 110`,
+		`db_operation_duration_seconds_sum{operation="create_or_get",phase="query_exec"} 0.1948`,
+		`db_operation_duration_seconds_count{operation="create_or_get",phase="query_exec"} 110`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="total",le="0.001"} 60`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="total",le="0.005"} 110`,
+		`db_operation_duration_seconds_bucket{operation="create_or_get",phase="total",le="+Inf"} 110`,
+		`db_operation_duration_seconds_sum{operation="create_or_get",phase="total"} 0.205`,
+		`db_operation_duration_seconds_count{operation="create_or_get",phase="total"} 110`,
+		`db_operation_duration_seconds_bucket{operation="claim_next",phase="conn_acquire",le="0.0001"} 200`,
+		`db_operation_duration_seconds_bucket{operation="claim_next",phase="conn_acquire",le="+Inf"} 200`,
+		`db_operation_duration_seconds_sum{operation="claim_next",phase="conn_acquire"} 0.020`,
+		`db_operation_duration_seconds_count{operation="claim_next",phase="conn_acquire"} 200`,
+		`db_operation_duration_seconds_bucket{operation="claim_next",phase="query_exec",le="0.001"} 100`,
+		`db_operation_duration_seconds_bucket{operation="claim_next",phase="query_exec",le="0.005"} 200`,
+		`db_operation_duration_seconds_bucket{operation="claim_next",phase="query_exec",le="+Inf"} 200`,
+		`db_operation_duration_seconds_sum{operation="claim_next",phase="query_exec"} 0.380`,
+		`db_operation_duration_seconds_count{operation="claim_next",phase="query_exec"} 200`,
+		`db_operation_duration_seconds_bucket{operation="claim_next",phase="total",le="0.001"} 100`,
+		`db_operation_duration_seconds_bucket{operation="claim_next",phase="total",le="0.005"} 200`,
+		`db_operation_duration_seconds_bucket{operation="claim_next",phase="total",le="+Inf"} 200`,
+		`db_operation_duration_seconds_sum{operation="claim_next",phase="total"} 0.400`,
+		`db_operation_duration_seconds_count{operation="claim_next",phase="total"} 200`,
+		`db_operation_duration_seconds_bucket{operation="complete",phase="conn_acquire",le="0.0001"} 100`,
+		`db_operation_duration_seconds_bucket{operation="complete",phase="conn_acquire",le="+Inf"} 100`,
+		`db_operation_duration_seconds_sum{operation="complete",phase="conn_acquire"} 0.010`,
+		`db_operation_duration_seconds_count{operation="complete",phase="conn_acquire"} 100`,
+		`db_operation_duration_seconds_bucket{operation="complete",phase="query_exec",le="0.001"} 100`,
+		`db_operation_duration_seconds_bucket{operation="complete",phase="query_exec",le="+Inf"} 100`,
+		`db_operation_duration_seconds_sum{operation="complete",phase="query_exec"} 0.040`,
+		`db_operation_duration_seconds_count{operation="complete",phase="query_exec"} 100`,
+		`db_operation_duration_seconds_bucket{operation="complete",phase="total",le="0.001"} 100`,
+		`db_operation_duration_seconds_bucket{operation="complete",phase="total",le="+Inf"} 100`,
+		`db_operation_duration_seconds_sum{operation="complete",phase="total"} 0.050`,
+		`db_operation_duration_seconds_count{operation="complete",phase="total"} 100`,
+	}, "\n")
+
+	startSnap := parsePrometheusMetrics(startBody, t0, "hash.sha256")
+	midSnap := parsePrometheusMetrics(midBody, t0.Add(1*time.Second), "hash.sha256")
+	endSnap := parsePrometheusMetrics(endBody, t0.Add(2*time.Second), "hash.sha256")
+
+	pool, ok := computeDBPoolStats([]metricsSnapshot{startSnap, midSnap, endSnap})
+	if !ok {
+		t.Fatal("expected computeDBPoolStats ok = true")
+	}
+	if pool.maxOpenConns != 25 || pool.peakOpenConns != 25 || pool.peakInUseConns != 25 || pool.minIdleConns != 0 || pool.peakIdleConns != 5 {
+		t.Fatalf("unexpected pool bounds: %+v", pool)
+	}
+	if pool.waitCountDelta != 12 || pool.waitDurationDelta != 240*time.Millisecond {
+		t.Fatalf("wait delta = (%d, %v), want (12, 240ms)", pool.waitCountDelta, pool.waitDurationDelta)
+	}
+	if pool.maxIdleClosed != 3 || pool.maxLifetimeClosed != 1 {
+		t.Fatalf("closed deltas = (%d, %d), want (3, 1)", pool.maxIdleClosed, pool.maxLifetimeClosed)
+	}
+	if len(pool.samples) != 3 || pool.samples[1].waitCountDelta != 10 || pool.samples[1].waitDurationDelta != 200*time.Millisecond {
+		t.Fatalf("unexpected samples: %+v", pool.samples)
+	}
+
+	ops, ok := computeDBOpStats(startSnap, true, endSnap, true)
+	if !ok || len(ops) != 4 {
+		t.Fatalf("computeDBOpStats() = (%d, %v), want (4, true)", len(ops), ok)
+	}
+	if ops[0].operation != "create_or_get" ||
+		ops[0].phases[0].phase != "conn_acquire" || ops[0].phases[0].count != 100 || ops[0].phases[0].avg != 100*time.Microsecond ||
+		ops[0].phases[1].phase != "query_exec" || ops[0].phases[1].count != 100 || ops[0].phases[1].avg != 1900*time.Microsecond ||
+		ops[0].phases[2].phase != "total" || ops[0].phases[2].count != 100 || ops[0].phases[2].avg != 2*time.Millisecond {
+		t.Errorf("create_or_get = %+v", ops[0])
+	}
+	if ops[1].operation != "claim_next" || ops[1].phases[2].count != 200 || ops[1].phases[2].avg != 2*time.Millisecond {
+		t.Errorf("claim_next = %+v, want total count=200 avg=2ms", ops[1])
+	}
+	if ops[2].operation != "complete" || ops[2].phases[0].avg != 100*time.Microsecond || ops[2].phases[1].avg != 400*time.Microsecond || ops[2].phases[2].avg != 500*time.Microsecond {
+		t.Errorf("complete = %+v", ops[2])
+	}
+	if ops[3].operation != "renew_lease" || ops[3].phases[2].count != 0 {
+		t.Errorf("renew_lease = %+v, want count=0", ops[3])
+	}
+
+	pgAct, ok := computePGActivityStats([]metricsSnapshot{startSnap, midSnap, endSnap})
+	if !ok {
+		t.Fatal("expected computePGActivityStats ok = true")
+	}
+	if pgAct.peakTotal != 25 || pgAct.peakRunning != 18 || pgAct.peakLockWait != 3 || pgAct.peakOtherWait != 4 || pgAct.peakIdle != 5 {
+		t.Fatalf("unexpected pgActivity peaks: %+v", pgAct)
+	}
+	if len(pgAct.waitEvents) != 2 || pgAct.waitEvents[0].name != "IO:WALSync" || pgAct.waitEvents[1].name != "Lock:tuple" {
+		t.Fatalf("unexpected pgActivity waitEvents: %+v", pgAct.waitEvents)
+	}
+	if len(pgAct.samples) != 3 || pgAct.samples[1].waitEvents != "IO:WALSync=4, Lock:tuple=3" {
+		t.Fatalf("unexpected pgActivity samples: %+v", pgAct.samples)
+	}
+
+	var buf bytes.Buffer
+	printResults(&buf, results{
+		submitted:     100,
+		completed:     100,
+		totalTime:     2 * time.Second,
+		hasDBStats:    true,
+		dbPool:        pool,
+		hasDBOpStats:  true,
+		dbOps:         ops,
+		hasPGActivity: true,
+		pgActivity:    pgAct,
+	})
+	out := buf.String()
+	for _, want := range []string{
+		"Database Pool Stats",
+		"Max open connections:      25",
+		"Connection waits:          12 (total: 240.00 ms, avg/wait: 20.00 ms)",
+		"Database Pool Samples (1s)",
+		"Database Operation Latencies",
+		"CreateOrGet:",
+		"conn_acquire:",
+		"query_exec:",
+		"total:",
+		"ClaimNext:",
+		"Task completion:",
+		"Heartbeat renewal:",
+		"PostgreSQL pg_stat_activity Summary (1s samples)",
+		"Active (executing SQL):",
+		"Active (waiting on locks):",
+		"Active wait events:        IO:WALSync (avg 1.67, peak 4), Lock:tuple (avg 1.00, peak 3)",
+		"PostgreSQL pg_stat_activity Samples (1s)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("printResults output missing %q\nfull output:\n%s", want, out)
+		}
+	}
+}
+
+func TestRedisPoolStatsAndBackendReporting(t *testing.T) {
+	body := `
+redis_pool_hits_total 120
+redis_pool_misses_total 4
+redis_pool_timeouts_total 0
+redis_pool_total_connections 6
+redis_pool_idle_connections 4
+redis_pool_stale_connections_total 1
+`
+	t0 := time.Now()
+	s0 := parsePrometheusMetrics(body, t0, "hash.sha256")
+	s1 := parsePrometheusMetrics(`
+redis_pool_hits_total 220
+redis_pool_misses_total 6
+redis_pool_timeouts_total 1
+redis_pool_total_connections 10
+redis_pool_idle_connections 2
+redis_pool_stale_connections_total 2
+`, t0.Add(2*time.Second), "hash.sha256")
+
+	rp, ok := computeRedisPoolStats([]metricsSnapshot{s0, s1})
+	if !ok {
+		t.Fatal("computeRedisPoolStats() ok = false, want true")
+	}
+	if rp.hitsDelta != 100 || rp.missesDelta != 2 || rp.timeoutsDelta != 1 || rp.staleConnsDelta != 1 {
+		t.Errorf("unexpected deltas: %+v", rp)
+	}
+	if rp.peakTotalConns != 10 || rp.minIdleConns != 2 || rp.peakIdleConns != 4 {
+		t.Errorf("unexpected connection bounds: %+v", rp)
+	}
+
+	var buf bytes.Buffer
+	printResults(&buf, results{
+		storageBackend:    "redis",
+		submitted:         10,
+		completed:         10,
+		totalTime:         time.Second,
+		hasRedisPoolStats: true,
+		redisPool:         rp,
+		hasDBOpStats:      true,
+		dbOps: []dbOpLatencyStats{
+			{
+				operation: "create_or_get",
+				label:     "CreateOrGet",
+				phases: []dbOpPhaseStats{
+					{phase: "query_exec", count: 10, totalTime: 20 * time.Millisecond, avg: 2 * time.Millisecond},
+					{phase: "total", count: 10, totalTime: 25 * time.Millisecond, avg: 2500 * time.Microsecond},
+				},
+			},
+		},
+	})
+	out := buf.String()
+	for _, want := range []string{
+		"Storage backend:           redis",
+		"Redis Pool Stats",
+		"Pool hits / misses:        100 hits, 2 misses",
+		"Redis Operation Latencies",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output missing %q\n%s", want, out)
+		}
 	}
 }

@@ -20,5 +20,28 @@ services:
     entrypoint: ["migrate"]
     profiles: ["tools"]
 
+  redis:
+    image: redis:7.4-alpine
+    container_name: gotask-redis
+    restart: unless-stopped
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+      REDIS_APPENDONLY: ${REDIS_APPENDONLY:-yes}
+      REDIS_APPENDFSYNC: ${REDIS_APPENDFSYNC:-everysec}
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    command:
+      - sh
+      - -c
+      - |
+        if [ -n "$$REDIS_PASSWORD" ]; then
+          exec redis-server --appendonly "$${REDIS_APPENDONLY}" --appendfsync "$${REDIS_APPENDFSYNC}" --save 60 1 --dir /data --requirepass "$$REDIS_PASSWORD"
+        else
+          exec redis-server --appendonly "$${REDIS_APPENDONLY}" --appendfsync "$${REDIS_APPENDFSYNC}" --save 60 1 --dir /data
+        fi
+    volumes:
+      - redis_data:/data
+
 volumes:
   postgres_data:
+  redis_data:

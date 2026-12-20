@@ -471,4 +471,23 @@ func TestHandler_CustomLimitsAndServerConfig(t *testing.T) {
 			t.Fatalf("custom server = (%q, %v), want (127.0.0.1:9999, 12s)", srvCustom.Addr, srvCustom.ReadHeaderTimeout)
 		}
 	})
+
+	t.Run("health includes backend when configured", func(t *testing.T) {
+		h := NewHandler(&mockSubmitter{}, &mockGetter{}).WithBackend("redis")
+		mux := http.NewServeMux()
+		h.RegisterRoutes(mux)
+
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /health status = %d, want %d", rec.Code, http.StatusOK)
+		}
+		var resp map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("decode /health: %v", err)
+		}
+		if resp["status"] != "ok" || resp["backend"] != "redis" {
+			t.Errorf("/health = %+v, want status=ok backend=redis", resp)
+		}
+	})
 }

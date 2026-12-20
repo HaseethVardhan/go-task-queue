@@ -11,12 +11,29 @@ import (
 
 	"github.com/HaseethVardhan/go-task-queue/internal/logging"
 	"github.com/HaseethVardhan/go-task-queue/internal/storage/postgres"
+	"github.com/HaseethVardhan/go-task-queue/internal/storage/redis"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
+)
+
+const (
+	BackendPostgres = "postgres"
+	BackendRedis    = "redis"
 )
 
 // Config holds all runtime configuration loaded from environment variables.
 type Config struct {
-	DatabaseURL string
+	StorageBackend string
+	DatabaseURL    string
+
+	// Redis Connection & Pool
+	RedisAddr         string
+	RedisPassword     string
+	RedisDB           int
+	RedisDialTimeout  time.Duration
+	RedisReadTimeout  time.Duration
+	RedisWriteTimeout time.Duration
+	RedisPoolSize     int
+	RedisMinIdleConns int
 
 	// Application & HTTP Server
 	ServerAddr              string
@@ -63,6 +80,13 @@ type Config struct {
 // Default returns a Config populated with safe default values.
 func Default() Config {
 	return Config{
+		StorageBackend: BackendPostgres,
+
+		RedisAddr:         "localhost:6379",
+		RedisDialTimeout:  5 * time.Second,
+		RedisReadTimeout:  3 * time.Second,
+		RedisWriteTimeout: 3 * time.Second,
+
 		ServerAddr:              ":8080",
 		ServerReadHeaderTimeout: 5 * time.Second,
 		HTTPShutdownTimeout:     5 * time.Second,
@@ -109,8 +133,35 @@ func Load() (Config, error) {
 func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 	cfg := Default()
 
+	if val, ok := lookupNonEmpty(lookup, "STORAGE_BACKEND"); ok {
+		cfg.StorageBackend = strings.ToLower(val)
+	}
 	if val, ok := lookupNonEmpty(lookup, "DATABASE_URL"); ok {
 		cfg.DatabaseURL = val
+	}
+	if val, ok := lookupNonEmpty(lookup, "REDIS_ADDR"); ok {
+		cfg.RedisAddr = val
+	}
+	if val, ok := lookupNonEmpty(lookup, "REDIS_PASSWORD"); ok {
+		cfg.RedisPassword = val
+	}
+	if err := parseInt(lookup, "REDIS_DB", &cfg.RedisDB); err != nil {
+		return Config{}, err
+	}
+	if err := parseDuration(lookup, "REDIS_DIAL_TIMEOUT", &cfg.RedisDialTimeout); err != nil {
+		return Config{}, err
+	}
+	if err := parseDuration(lookup, "REDIS_READ_TIMEOUT", &cfg.RedisReadTimeout); err != nil {
+		return Config{}, err
+	}
+	if err := parseDuration(lookup, "REDIS_WRITE_TIMEOUT", &cfg.RedisWriteTimeout); err != nil {
+		return Config{}, err
+	}
+	if err := parseInt(lookup, "REDIS_POOL_SIZE", &cfg.RedisPoolSize); err != nil {
+		return Config{}, err
+	}
+	if err := parseInt(lookup, "REDIS_MIN_IDLE_CONNS", &cfg.RedisMinIdleConns); err != nil {
+		return Config{}, err
 	}
 
 	if val, ok := lookupNonEmpty(lookup, "SERVER_ADDR"); ok {
@@ -218,6 +269,33 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 
 // Validate checks invariants across configuration fields.
 func (c Config) Validate() error {
+	switch c.StorageBackend {
+	case BackendPostgres, BackendRedis:
+	default:
+		return fmt.Errorf("invalid STORAGE_BACKEND %q: must be %q or %q", c.StorageBackend, BackendPostgres, BackendRedis)
+	}
+	if c.StorageBackend == BackendRedis && strings.TrimSpace(c.RedisAddr) == "" {
+		return fmt.Errorf("REDIS_ADDR cannot be empty when STORAGE_BACKEND=%s", BackendRedis)
+	}
+	if c.RedisDB < 0 {
+		return fmt.Errorf("REDIS_DB must be >= 0")
+	}
+	if c.RedisDialTimeout <= 0 {
+		return fmt.Errorf("REDIS_DIAL_TIMEOUT must be greater than 0")
+	}
+	if c.RedisReadTimeout <= 0 {
+		return fmt.Errorf("REDIS_READ_TIMEOUT must be greater than 0")
+	}
+	if c.RedisWriteTimeout <= 0 {
+		return fmt.Errorf("REDIS_WRITE_TIMEOUT must be greater than 0")
+	}
+	if c.RedisPoolSize < 0 {
+		return fmt.Errorf("REDIS_POOL_SIZE must be >= 0")
+	}
+	if c.RedisMinIdleConns < 0 {
+		return fmt.Errorf("REDIS_MIN_IDLE_CONNS must be >= 0")
+	}
+
 	if strings.TrimSpace(c.ServerAddr) == "" {
 		return fmt.Errorf("SERVER_ADDR cannot be empty")
 	}
@@ -313,6 +391,20 @@ func (c Config) DBPoolConfig() postgres.PoolConfig {
 		MaxOpenConns:    c.DBMaxOpenConns,
 		MaxIdleConns:    c.DBMaxIdleConns,
 		ConnMaxLifetime: c.DBConnMaxLifetime,
+	}
+}
+
+// RedisConfig converts the Redis settings into a redis.Config.
+func (c Config) RedisConfig() redis.Config {
+	return redis.Config{
+		Addr:         c.RedisAddr,
+		Password:     c.RedisPassword,
+		DB:           c.RedisDB,
+		DialTimeout:  c.RedisDialTimeout,
+		ReadTimeout:  c.RedisReadTimeout,
+		WriteTimeout: c.RedisWriteTimeout,
+		PoolSize:     c.RedisPoolSize,
+		MinIdleConns: c.RedisMinIdleConns,
 	}
 }
 

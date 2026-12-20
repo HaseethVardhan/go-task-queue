@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/HaseethVardhan/go-task-queue/internal/logging"
+	"github.com/HaseethVardhan/go-task-queue/internal/storage"
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
 
@@ -18,12 +19,29 @@ type Metrics interface {
 	WorkerLeaseRecovered()
 }
 
-type QueueStats struct {
-	Pending                 int
-	Processing              int
-	RetryWait               int
-	OldestPendingAgeSeconds float64
+type dbOperationMetrics interface {
+	ObserveDBOperationDuration(operation string, duration time.Duration)
 }
+
+type dbOperationPhaseMetrics interface {
+	ObserveDBOperationPhaseDuration(operation, phase string, duration time.Duration)
+}
+
+const (
+	opCreateOrGet = "create_or_get"
+	opClaimNext   = "claim_next"
+	opComplete    = "complete"
+	opRenewLease  = "renew_lease"
+
+	phaseConnAcquire = "conn_acquire"
+	phaseQueryExec   = "query_exec"
+	phaseTotal       = "total"
+)
+
+// QueueStats is an alias for storage.QueueStats.
+type QueueStats = storage.QueueStats
+
+var _ storage.TaskRepository = (*TaskRepository)(nil)
 
 const defaultDLQLimit = 50
 
@@ -88,6 +106,46 @@ func (r *TaskRepository) log() *slog.Logger {
 		return r.logger
 	}
 	return slog.Default()
+}
+
+func (r *TaskRepository) observeOpPhase(operation, phase string, d time.Duration) {
+	if obs, ok := r.metrics.(dbOperationPhaseMetrics); ok {
+		obs.ObserveDBOperationPhaseDuration(operation, phase, d)
+		return
+	}
+	if phase == phaseTotal {
+		if obs, ok := r.metrics.(dbOperationMetrics); ok {
+			obs.ObserveDBOperationDuration(operation, d)
+		}
+	}
+}
+
+func (r *TaskRepository) runWithConn(ctx context.Context, operation string, fn func(conn *sql.Conn) error) error {
+	opStart := time.Now()
+
+	acquireStart := time.Now()
+	conn, err := r.db.Conn(ctx)
+	r.observeOpPhase(operation, phaseConnAcquire, time.Since(acquireStart))
+	if err != nil {
+		r.observeOpPhase(operation, phaseTotal, time.Since(opStart))
+		return err
+	}
+
+	closed := false
+	defer func() {
+		if !closed {
+			_ = conn.Close()
+		}
+	}()
+
+	queryStart := time.Now()
+	fnErr := fn(conn)
+	r.observeOpPhase(operation, phaseQueryExec, time.Since(queryStart))
+
+	_ = conn.Close()
+	closed = true
+	r.observeOpPhase(operation, phaseTotal, time.Since(opStart))
+	return fnErr
 }
 
 func nullableString(s string) sql.NullString {
@@ -198,36 +256,49 @@ func (r *TaskRepository) CreateOrGet(ctx context.Context, t task.Task) (task.Tas
 		args = []any{t.ID, t.Type, string(payload), key, t.AvailableAt}
 	}
 
-	createdTask, err := scanTask(r.db.QueryRowContext(ctx, insertQuery, args...))
-	if err == nil {
-		return createdTask, true, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) || !key.Valid {
-		return task.Task{}, false, fmt.Errorf("create task: %w", err)
-	}
+	var resultTask task.Task
+	var created bool
+	err := r.runWithConn(ctx, opCreateOrGet, func(conn *sql.Conn) error {
+		createdTask, err := scanTask(conn.QueryRowContext(ctx, insertQuery, args...))
+		if err == nil {
+			resultTask = createdTask
+			created = true
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) || !key.Valid {
+			return fmt.Errorf("create task: %w", err)
+		}
 
-	var payloadMatches bool
-	existing, err := scanTask(
-		r.db.QueryRowContext(
-			ctx,
-			`SELECT `+taskColumns+`, (type = $2 AND payload = $3::jsonb) AS payload_matches
-			FROM tasks
-			WHERE idempotency_key = $1`,
-			t.IdempotencyKey,
-			t.Type,
-			string(payload),
-		),
-		&payloadMatches,
-	)
+		var payloadMatches bool
+		existing, err := scanTask(
+			conn.QueryRowContext(
+				ctx,
+				`SELECT `+taskColumns+`, (type = $2 AND payload = $3::jsonb) AS payload_matches
+				FROM tasks
+				WHERE idempotency_key = $1`,
+				t.IdempotencyKey,
+				t.Type,
+				string(payload),
+			),
+			&payloadMatches,
+		)
+		if err != nil {
+			return fmt.Errorf("get existing idempotent task: %w", err)
+		}
+
+		if !payloadMatches {
+			return task.ErrIdempotencyConflict
+		}
+
+		resultTask = existing
+		created = false
+		return nil
+	})
 	if err != nil {
-		return task.Task{}, false, fmt.Errorf("get existing idempotent task: %w", err)
+		return task.Task{}, false, err
 	}
 
-	if !payloadMatches {
-		return task.Task{}, false, task.ErrIdempotencyConflict
-	}
-
-	return existing, false, nil
+	return resultTask, created, nil
 }
 
 func (r *TaskRepository) GetByID(ctx context.Context, id string) (task.Task, error) {
@@ -357,7 +428,57 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 	}
 	leaseSeconds := leaseDuration.Seconds()
 
-	rows, err := r.db.QueryContext(
+	var claimed task.Task
+	var hasClaimed bool
+	var leaseRecovered bool
+	var exhaustedTasks []task.Task
+
+	err := r.runWithConn(ctx, opClaimNext, func(conn *sql.Conn) error {
+		var queryErr error
+		claimed, hasClaimed, leaseRecovered, exhaustedTasks, queryErr = r.claimNextQuery(ctx, conn, workerID, leaseSeconds)
+		return queryErr
+	})
+	if err != nil {
+		return task.Task{}, false, err
+	}
+
+	for _, et := range exhaustedTasks {
+		if r.metrics != nil {
+			r.metrics.TaskFailed(et.Type)
+		}
+		lastErr := "max attempts exhausted: lease expired"
+		if et.LastError != nil && *et.LastError != "" {
+			lastErr = *et.LastError
+		}
+		r.log().Error("Task permanently failed",
+			slog.String(logging.FieldTaskID, et.ID),
+			slog.String(logging.FieldTaskType, et.Type),
+			slog.Int(logging.FieldAttempt, et.Attempts),
+			slog.String(logging.FieldError, lastErr),
+		)
+	}
+
+	if hasClaimed && leaseRecovered {
+		if r.metrics != nil {
+			r.metrics.WorkerLeaseRecovered()
+		}
+		r.log().Warn("Lease recovered",
+			slog.String(logging.FieldTaskID, claimed.ID),
+			slog.String(logging.FieldTaskType, claimed.Type),
+			slog.String(logging.FieldWorkerID, workerID),
+			slog.Int(logging.FieldAttempt, claimed.Attempts),
+		)
+	}
+
+	if !hasClaimed {
+		return task.Task{}, false, nil
+	}
+
+	return claimed, true, nil
+}
+
+func (r *TaskRepository) claimNextQuery(ctx context.Context, conn *sql.Conn, workerID string, leaseSeconds float64) (task.Task, bool, bool, []task.Task, error) {
+	rows, err := conn.QueryContext(
 		ctx,
 		`
 		WITH failed_exhausted AS (
@@ -444,7 +565,7 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 		r.effectiveMaxAttempts(),
 	)
 	if err != nil {
-		return task.Task{}, false, fmt.Errorf("claim task: %w", err)
+		return task.Task{}, false, false, nil, fmt.Errorf("claim task: %w", err)
 	}
 	defer rows.Close()
 
@@ -458,7 +579,7 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 		var rowLeaseRecovered bool
 		rowTask, err := scanTask(rows, &isExhaustedFail, &rowLeaseRecovered)
 		if err != nil {
-			return task.Task{}, false, fmt.Errorf("scan claimed task: %w", err)
+			return task.Task{}, false, false, nil, fmt.Errorf("scan claimed task: %w", err)
 		}
 		if isExhaustedFail {
 			exhaustedTasks = append(exhaustedTasks, rowTask)
@@ -470,42 +591,10 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 	}
 
 	if err := rows.Err(); err != nil {
-		return task.Task{}, false, fmt.Errorf("iterate claimed tasks: %w", err)
+		return task.Task{}, false, false, nil, fmt.Errorf("iterate claimed tasks: %w", err)
 	}
 
-	for _, et := range exhaustedTasks {
-		if r.metrics != nil {
-			r.metrics.TaskFailed(et.Type)
-		}
-		lastErr := "max attempts exhausted: lease expired"
-		if et.LastError != nil && *et.LastError != "" {
-			lastErr = *et.LastError
-		}
-		r.log().Error("Task permanently failed",
-			slog.String(logging.FieldTaskID, et.ID),
-			slog.String(logging.FieldTaskType, et.Type),
-			slog.Int(logging.FieldAttempt, et.Attempts),
-			slog.String(logging.FieldError, lastErr),
-		)
-	}
-
-	if hasClaimed && leaseRecovered {
-		if r.metrics != nil {
-			r.metrics.WorkerLeaseRecovered()
-		}
-		r.log().Warn("Lease recovered",
-			slog.String(logging.FieldTaskID, claimed.ID),
-			slog.String(logging.FieldTaskType, claimed.Type),
-			slog.String(logging.FieldWorkerID, workerID),
-			slog.Int(logging.FieldAttempt, claimed.Attempts),
-		)
-	}
-
-	if !hasClaimed {
-		return task.Task{}, false, nil
-	}
-
-	return claimed, true, nil
+	return claimed, hasClaimed, leaseRecovered, exhaustedTasks, nil
 }
 
 func (r *TaskRepository) RenewLease(ctx context.Context, id string, workerID string, fencingToken int64, leaseDuration time.Duration) error {
@@ -517,77 +606,79 @@ func (r *TaskRepository) RenewLease(ctx context.Context, id string, workerID str
 	}
 	leaseSeconds := leaseDuration.Seconds()
 
-	result, err := r.db.ExecContext(
-		ctx,
-		`
-		UPDATE tasks
-		SET lease_expires_at = NOW() + make_interval(secs => $4)
-		WHERE id = $1
-		  AND status = 'processing'
-		  AND worker_id = $2
-		  AND fencing_token = $3
-		  AND lease_expires_at > NOW()
-		`,
-		id,
-		workerID,
-		fencingToken,
-		leaseSeconds,
-	)
+	return r.runWithConn(ctx, opRenewLease, func(conn *sql.Conn) error {
+		result, err := conn.ExecContext(
+			ctx,
+			`
+			UPDATE tasks
+			SET lease_expires_at = NOW() + make_interval(secs => $4)
+			WHERE id = $1
+			  AND status = 'processing'
+			  AND worker_id = $2
+			  AND fencing_token = $3
+			  AND lease_expires_at > NOW()
+			`,
+			id,
+			workerID,
+			fencingToken,
+			leaseSeconds,
+		)
+		if err != nil {
+			return fmt.Errorf("renew lease: %w", err)
+		}
 
-	if err != nil {
-		return fmt.Errorf("renew lease: %w", err)
-	}
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check renewed lease: %w", err)
+		}
 
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check renewed lease: %w", err)
-	}
+		if rowsAffected == 0 {
+			return fmt.Errorf("renew lease for task %q: %w", id, task.ErrLeaseLost)
+		}
 
-	if rowsAffected == 0 {
-		return fmt.Errorf("renew lease for task %q: %w", id, task.ErrLeaseLost)
-	}
-
-	return nil
+		return nil
+	})
 }
 
 func (r *TaskRepository) Complete(ctx context.Context, id string, workerID string, fencingToken int64) error {
-	result, err := r.db.ExecContext(
-		ctx,
-		`
-		UPDATE tasks
-		SET status = 'completed',
-		    last_error = NULL,
-		    worker_id = NULL,
-		    lease_expires_at = NULL,
-		    completed_at = NOW()
-		WHERE id = $1
-		  AND status = 'processing'
-		  AND worker_id = $2
-		  AND fencing_token = $3
-		`,
-		id,
-		workerID,
-		fencingToken,
-	)
-
-	if err != nil {
-		return fmt.Errorf("complete task: %w", err)
-	}
-
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("check completed task: %w", err)
-	}
-
-	if rowsAffected == 0 {
-		return fmt.Errorf(
-			"complete task %q: %w",
+	return r.runWithConn(ctx, opComplete, func(conn *sql.Conn) error {
+		result, err := conn.ExecContext(
+			ctx,
+			`
+			UPDATE tasks
+			SET status = 'completed',
+			    last_error = NULL,
+			    worker_id = NULL,
+			    lease_expires_at = NULL,
+			    completed_at = NOW()
+			WHERE id = $1
+			  AND status = 'processing'
+			  AND worker_id = $2
+			  AND fencing_token = $3
+			`,
 			id,
-			task.ErrLeaseLost,
+			workerID,
+			fencingToken,
 		)
-	}
+		if err != nil {
+			return fmt.Errorf("complete task: %w", err)
+		}
 
-	return nil
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check completed task: %w", err)
+		}
+
+		if rowsAffected == 0 {
+			return fmt.Errorf(
+				"complete task %q: %w",
+				id,
+				task.ErrLeaseLost,
+			)
+		}
+
+		return nil
+	})
 }
 
 func (r *TaskRepository) Fail(ctx context.Context, id string, workerID string, fencingToken int64, lastError ...string) error {

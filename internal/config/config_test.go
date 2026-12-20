@@ -27,6 +27,9 @@ func TestLoadFromLookup_Defaults(t *testing.T) {
 
 func TestLoadFromLookup_BlankValuesUseDefaults(t *testing.T) {
 	cfg, err := LoadFromLookup(mapLookup(map[string]string{
+		"STORAGE_BACKEND":          " ",
+		"REDIS_ADDR":               "",
+		"REDIS_DB":                 "  ",
 		"SERVER_ADDR":              "   ",
 		"WORKER_COUNT":             "",
 		"LOG_LEVEL":                "  ",
@@ -154,6 +157,10 @@ func TestLoadFromLookup_InvalidValues(t *testing.T) {
 		name string
 		env  map[string]string
 	}{
+		{name: "invalid storage backend", env: map[string]string{"STORAGE_BACKEND": "sqlite"}},
+		{name: "negative redis db", env: map[string]string{"REDIS_DB": "-1"}},
+		{name: "non-positive redis dial timeout", env: map[string]string{"REDIS_DIAL_TIMEOUT": "0s"}},
+		{name: "negative redis pool size", env: map[string]string{"REDIS_POOL_SIZE": "-1"}},
 		{name: "invalid int", env: map[string]string{"WORKER_COUNT": "abc"}},
 		{name: "zero worker count", env: map[string]string{"WORKER_COUNT": "0"}},
 		{name: "invalid int64", env: map[string]string{"MAX_REQUEST_BODY_BYTES": "1mb"}},
@@ -183,6 +190,32 @@ func TestLoadFromLookup_InvalidValues(t *testing.T) {
 				t.Fatalf("LoadFromLookup(%v) expected error, got nil", tc.env)
 			}
 		})
+	}
+}
+
+func TestLoadFromLookup_RedisOverrides(t *testing.T) {
+	cfg, err := LoadFromLookup(mapLookup(map[string]string{
+		"STORAGE_BACKEND":      "REDIS",
+		"REDIS_ADDR":           "127.0.0.1:6380",
+		"REDIS_PASSWORD":       "secret",
+		"REDIS_DB":             "2",
+		"REDIS_DIAL_TIMEOUT":   "7s",
+		"REDIS_READ_TIMEOUT":   "4s",
+		"REDIS_WRITE_TIMEOUT":  "6s",
+		"REDIS_POOL_SIZE":      "30",
+		"REDIS_MIN_IDLE_CONNS": "5",
+	}))
+	if err != nil {
+		t.Fatalf("LoadFromLookup() error = %v", err)
+	}
+	if cfg.StorageBackend != BackendRedis {
+		t.Errorf("StorageBackend = %q, want %q", cfg.StorageBackend, BackendRedis)
+	}
+	rc := cfg.RedisConfig()
+	if rc.Addr != "127.0.0.1:6380" || rc.Password != "secret" || rc.DB != 2 ||
+		rc.DialTimeout != 7*time.Second || rc.ReadTimeout != 4*time.Second || rc.WriteTimeout != 6*time.Second ||
+		rc.PoolSize != 30 || rc.MinIdleConns != 5 {
+		t.Errorf("RedisConfig() = %+v", rc)
 	}
 }
 

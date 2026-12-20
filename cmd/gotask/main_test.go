@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/HaseethVardhan/go-task-queue/internal/config"
 	"github.com/HaseethVardhan/go-task-queue/internal/logging"
 	"github.com/HaseethVardhan/go-task-queue/internal/metrics"
 	"github.com/HaseethVardhan/go-task-queue/internal/storage/postgres"
@@ -194,5 +195,23 @@ func TestRunLifecycle_LogsApplicationStartedAndShuttingDown(t *testing.T) {
 	}
 	if second["level"] != "INFO" || second["msg"] != "Application shutting down" {
 		t.Errorf("second log = %+v, want INFO Application shutting down", second)
+	}
+}
+
+func TestInitStorageBackend_Validation(t *testing.T) {
+	logger := logging.New(nil)
+	collector := metrics.New()
+
+	cfgInvalid := config.Default()
+	cfgInvalid.StorageBackend = "unknown"
+	if _, _, _, err := initStorageBackend(context.Background(), cfgInvalid, collector, logger); err == nil {
+		t.Fatal("expected error for unsupported storage backend")
+	}
+
+	cfgMissingPG := config.Default()
+	cfgMissingPG.StorageBackend = config.BackendPostgres
+	cfgMissingPG.DatabaseURL = ""
+	if _, _, _, err := initStorageBackend(context.Background(), cfgMissingPG, collector, logger); err == nil {
+		t.Fatal("expected error for empty DATABASE_URL when STORAGE_BACKEND=postgres")
 	}
 }

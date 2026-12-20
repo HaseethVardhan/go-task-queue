@@ -21,7 +21,9 @@ import (
 	"github.com/HaseethVardhan/go-task-queue/internal/metrics"
 	"github.com/HaseethVardhan/go-task-queue/internal/service"
 	"github.com/HaseethVardhan/go-task-queue/internal/simulation"
+	"github.com/HaseethVardhan/go-task-queue/internal/storage"
 	"github.com/HaseethVardhan/go-task-queue/internal/storage/postgres"
+	"github.com/HaseethVardhan/go-task-queue/internal/storage/redis"
 	"github.com/HaseethVardhan/go-task-queue/internal/worker"
 )
 
@@ -32,7 +34,7 @@ const (
 )
 
 type queueStatsProvider interface {
-	GetQueueStats(ctx context.Context) (postgres.QueueStats, error)
+	GetQueueStats(ctx context.Context) (storage.QueueStats, error)
 }
 
 type queueMetricsUpdater interface {
@@ -60,32 +62,20 @@ func main() {
 	)
 	defer stop()
 
-	if cfg.DatabaseURL == "" {
-		fmt.Fprintln(os.Stderr, "DATABASE_URL environment variable is required")
-		os.Exit(1)
-	}
-
-	dbCtx, cancel := context.WithTimeout(signalCtx, cfg.DBConnectTimeout)
-	db, err := postgres.OpenWithConfig(dbCtx, cfg.DatabaseURL, cfg.DBPoolConfig())
-	cancel()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "connect to database: %v\n", err)
-		os.Exit(1)
-	}
-
 	collector := metrics.New()
-	repo := postgres.NewTaskRepository(db).
-		WithMetrics(collector).
-		WithLogger(logger).
-		WithDefaultDLQLimit(cfg.DLQDefaultLimit).
-		WithMaxAttempts(cfg.RetryMaxAttempts)
+	repo, storageCloser, cleanup, err := initStorageBackend(signalCtx, cfg, collector, logger)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
 
 	registry := handler.NewRegistry()
 
 	if err := simulation.RegisterHandlersWithOptions(registry, repo, simulation.Options{
 		HashIterations: cfg.HashIterations,
 	}); err != nil {
-		_ = db.Close()
+		cleanup()
+		_ = storageCloser.Close()
 		fmt.Fprintf(os.Stderr, "register simulation handlers: %v\n", err)
 		os.Exit(1)
 	}
@@ -94,6 +84,7 @@ func main() {
 
 	taskService := service.NewTaskService(repo).WithMetrics(collector).WithLogger(logger)
 	apiHandler := api.NewHandler(taskService, repo).
+		WithBackend(cfg.StorageBackend).
 		WithMetricsHandler(collector.Handler()).
 		WithMaxRequestBodyBytes(cfg.MaxRequestBodyBytes).
 		WithDLQLimits(cfg.DLQDefaultLimit, cfg.DLQMaxLimit)
@@ -105,7 +96,8 @@ func main() {
 	})
 	ln, err := net.Listen("tcp", server.Addr)
 	if err != nil {
-		_ = db.Close()
+		cleanup()
+		_ = storageCloser.Close()
 		fmt.Fprintf(os.Stderr, "listen on %s: %v\n", server.Addr, err)
 		os.Exit(1)
 	}
@@ -144,13 +136,88 @@ func main() {
 		func(workerCtx context.Context) {
 			runQueueMetricsRefresher(workerCtx, repo, collector, cfg.MetricsRefreshInterval, cfg.MetricsQueryTimeout)
 		},
-		db,
+		storageCloser,
 		cfg.HTTPShutdownTimeout,
 		pprofSrv,
 	)
 
+	cleanup()
+
 	if exitCode != 0 {
 		os.Exit(exitCode)
+	}
+}
+
+func initStorageBackend(
+	ctx context.Context,
+	cfg config.Config,
+	collector *metrics.Collector,
+	logger *slog.Logger,
+) (storage.TaskRepository, io.Closer, func(), error) {
+	switch cfg.StorageBackend {
+	case config.BackendPostgres:
+		if cfg.DatabaseURL == "" {
+			return nil, nil, nil, errors.New("DATABASE_URL environment variable is required")
+		}
+
+		dbCtx, cancel := context.WithTimeout(ctx, cfg.DBConnectTimeout)
+		db, err := postgres.OpenWithConfig(dbCtx, cfg.DatabaseURL, cfg.DBPoolConfig())
+		cancel()
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("connect to database: %w", err)
+		}
+
+		collector.WithDBStats(db)
+
+		diagCtx, diagCancel := context.WithTimeout(ctx, cfg.DBConnectTimeout)
+		diagDB, diagErr := postgres.OpenWithConfig(diagCtx, cfg.DatabaseURL, postgres.PoolConfig{
+			MaxOpenConns:    1,
+			MaxIdleConns:    1,
+			ConnMaxLifetime: cfg.DBConnMaxLifetime,
+		})
+		diagCancel()
+		if diagErr != nil {
+			logger.Warn("Disable pg_stat_activity diagnostic collector",
+				slog.String(logging.FieldError, diagErr.Error()),
+			)
+		} else {
+			collector.WithPGStatActivity(diagDB)
+		}
+
+		repo := postgres.NewTaskRepository(db).
+			WithMetrics(collector).
+			WithLogger(logger).
+			WithDefaultDLQLimit(cfg.DLQDefaultLimit).
+			WithMaxAttempts(cfg.RetryMaxAttempts)
+
+		cleanup := func() {
+			if diagDB != nil {
+				_ = diagDB.Close()
+			}
+		}
+		return repo, db, cleanup, nil
+
+	case config.BackendRedis:
+		redisCfg := cfg.RedisConfig()
+		connCtx, cancel := context.WithTimeout(ctx, redisCfg.DialTimeout)
+		client, err := redis.Open(connCtx, redisCfg)
+		cancel()
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("connect to redis: %w", err)
+		}
+
+		collector.WithRedisPoolStats(client)
+
+		repo := redis.NewTaskRepository(client).
+			WithMetrics(collector).
+			WithLogger(logger).
+			WithDefaultDLQLimit(cfg.DLQDefaultLimit).
+			WithMaxAttempts(cfg.RetryMaxAttempts)
+
+		return repo, client, func() {}, nil
+
+	default:
+		return nil, nil, nil, fmt.Errorf("unsupported storage backend %q", cfg.StorageBackend)
 	}
 }
 

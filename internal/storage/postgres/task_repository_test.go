@@ -1173,9 +1173,10 @@ func TestEmailDelivery_UniqueConstraint(t *testing.T) {
 }
 
 type mockRepoMetrics struct {
-	mu         sync.Mutex
-	failed     []string
-	recoveries int
+	mu               sync.Mutex
+	failed           []string
+	recoveries       int
+	opPhaseDurations map[string]map[string][]time.Duration
 }
 
 func (m *mockRepoMetrics) TaskFailed(taskType string) {
@@ -1188,6 +1189,18 @@ func (m *mockRepoMetrics) WorkerLeaseRecovered() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.recoveries++
+}
+
+func (m *mockRepoMetrics) ObserveDBOperationPhaseDuration(operation, phase string, duration time.Duration) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.opPhaseDurations == nil {
+		m.opPhaseDurations = make(map[string]map[string][]time.Duration)
+	}
+	if m.opPhaseDurations[operation] == nil {
+		m.opPhaseDurations[operation] = make(map[string][]time.Duration)
+	}
+	m.opPhaseDurations[operation][phase] = append(m.opPhaseDurations[operation][phase], duration)
 }
 
 func TestTaskRepository_GetQueueStats(t *testing.T) {
@@ -1370,5 +1383,50 @@ func TestTaskRepository_ClaimNext_StructuredLogs(t *testing.T) {
 		failEntry[logging.FieldAttempt] != float64(task.DefaultMaxAttempts) ||
 		failEntry[logging.FieldError] != "max attempts exhausted: lease expired" {
 		t.Errorf("unexpected Task permanently failed fields: %+v", failEntry)
+	}
+}
+
+func TestTaskRepository_OperationLatencies(t *testing.T) {
+	db := openTestDB(t)
+	m := &mockRepoMetrics{}
+	repo := postgres.NewTaskRepository(db).WithMetrics(m)
+	ctx := context.Background()
+
+	id := fmt.Sprintf("op-lat-%d", time.Now().UnixNano())
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(context.Background(), `DELETE FROM tasks WHERE id = $1`, id)
+	})
+
+	_, created, err := repo.CreateOrGet(ctx, task.Task{
+		ID:             id,
+		Type:           "demo",
+		Payload:        json.RawMessage(`{}`),
+		IdempotencyKey: id,
+	})
+	if err != nil || !created {
+		t.Fatalf("CreateOrGet() = (%v, %v), want created=true err=nil", created, err)
+	}
+
+	claimed, ok, err := repo.ClaimNext(ctx, "op-lat-worker", 10*time.Second)
+	if err != nil || !ok {
+		t.Fatalf("ClaimNext() = (%v, %v), want ok=true err=nil", ok, err)
+	}
+
+	if err := repo.RenewLease(ctx, claimed.ID, "op-lat-worker", claimed.FencingToken, 10*time.Second); err != nil {
+		t.Fatalf("RenewLease() error = %v", err)
+	}
+
+	if err := repo.Complete(ctx, claimed.ID, "op-lat-worker", claimed.FencingToken); err != nil {
+		t.Fatalf("Complete() error = %v", err)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, op := range []string{"create_or_get", "claim_next", "renew_lease", "complete"} {
+		for _, phase := range []string{"conn_acquire", "query_exec", "total"} {
+			if len(m.opPhaseDurations[op][phase]) == 0 {
+				t.Errorf("expected at least one recorded duration for (%q, %q)", op, phase)
+			}
+		}
 	}
 }

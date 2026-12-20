@@ -54,6 +54,7 @@ const (
 )
 
 type config struct {
+	backend               string
 	tasks                 int
 	tasksPerSec           int
 	duration              time.Duration
@@ -75,6 +76,7 @@ type latencyStats struct {
 }
 
 type results struct {
+	storageBackend             string
 	submitted                  int
 	completed                  int
 	failed                     int
@@ -126,6 +128,112 @@ type results struct {
 	avgMemoryBytes             float64
 	peakMemoryBytes            float64
 	memMetricLabel             string
+	hasDBStats                 bool
+	dbPool                     dbPoolStats
+	hasDBOpStats               bool
+	dbOps                      []dbOpLatencyStats
+	hasPGActivity              bool
+	pgActivity                 pgActivityStats
+	hasRedisPoolStats          bool
+	redisPool                  redisPoolStats
+}
+
+type redisPoolStats struct {
+	hitsDelta       int64
+	missesDelta     int64
+	timeoutsDelta   int64
+	staleConnsDelta int64
+	avgTotalConns   float64
+	peakTotalConns  int
+	avgIdleConns    float64
+	minIdleConns    int
+	peakIdleConns   int
+}
+
+type dbPoolSample struct {
+	elapsed           time.Duration
+	maxOpen           int
+	open              int
+	inUse             int
+	idle              int
+	waitCountTotal    int64
+	waitCountDelta    int64
+	waitDurationTotal time.Duration
+	waitDurationDelta time.Duration
+}
+
+type dbPoolStats struct {
+	maxOpenConns      int
+	avgOpenConns      float64
+	peakOpenConns     int
+	avgInUseConns     float64
+	peakInUseConns    int
+	avgIdleConns      float64
+	minIdleConns      int
+	peakIdleConns     int
+	waitCountDelta    int64
+	waitDurationDelta time.Duration
+	maxIdleClosed     int64
+	maxIdleTimeClosed int64
+	maxLifetimeClosed int64
+	samples           []dbPoolSample
+}
+
+type dbOpPhaseStats struct {
+	phase     string
+	count     int64
+	totalTime time.Duration
+	avg       time.Duration
+	p50       time.Duration
+	p95       time.Duration
+	p99       time.Duration
+}
+
+type dbOpLatencyStats struct {
+	operation string
+	label     string
+	phases    []dbOpPhaseStats
+}
+
+type pgActivityRow struct {
+	state         string
+	waitEventType string
+	waitEvent     string
+	count         int64
+}
+
+type pgWaitEventSummary struct {
+	name string
+	avg  float64
+	peak int64
+}
+
+type pgActivitySample struct {
+	elapsed    time.Duration
+	total      int64
+	running    int64
+	lockWait   int64
+	otherWait  int64
+	idle       int64
+	idleInTx   int64
+	waitEvents string
+}
+
+type pgActivityStats struct {
+	avgTotal      float64
+	peakTotal     int64
+	avgRunning    float64
+	peakRunning   int64
+	avgLockWait   float64
+	peakLockWait  int64
+	avgOtherWait  float64
+	peakOtherWait int64
+	avgIdle       float64
+	peakIdle      int64
+	avgIdleInTx   float64
+	peakIdleInTx  int64
+	waitEvents    []pgWaitEventSummary
+	samples       []pgActivitySample
 }
 
 type submitResponse struct {
@@ -149,24 +257,55 @@ type submittedTask struct {
 	submitDone  time.Time
 }
 
+type dbOpKey struct {
+	operation string
+	phase     string
+}
+
+type histSnapshot struct {
+	count      float64
+	sumSeconds float64
+	buckets    map[float64]float64
+}
+
 type metricsSnapshot struct {
-	wallTime        time.Time
-	hasCPU          bool
-	cpuSeconds      float64
-	hasMemory       bool
-	memBytes        float64
-	memMetricLabel  string
-	gomaxprocs      float64
-	hasTaskMetrics  bool
-	tasksSubmitted  float64
-	tasksCompleted  float64
-	tasksFailed     float64
-	tasksRetried    float64
-	leaseRecoveries float64
-	hasExecHist     bool
-	execCount       float64
-	execSumSeconds  float64
-	execBuckets     map[float64]float64
+	wallTime            time.Time
+	hasCPU              bool
+	cpuSeconds          float64
+	hasMemory           bool
+	memBytes            float64
+	memMetricLabel      string
+	gomaxprocs          float64
+	hasTaskMetrics      bool
+	tasksSubmitted      float64
+	tasksCompleted      float64
+	tasksFailed         float64
+	tasksRetried        float64
+	leaseRecoveries     float64
+	hasExecHist         bool
+	execCount           float64
+	execSumSeconds      float64
+	execBuckets         map[float64]float64
+	hasDBStats          bool
+	dbMaxOpenConns      float64
+	dbOpenConns         float64
+	dbInUseConns        float64
+	dbIdleConns         float64
+	dbWaitCount         float64
+	dbWaitDurationSecs  float64
+	dbMaxIdleClosed     float64
+	dbMaxIdleTimeClosed float64
+	dbMaxLifetimeClosed float64
+	dbOpHists           map[dbOpKey]*histSnapshot
+	hasPGActivity       bool
+	pgActivity          []pgActivityRow
+	hasRedisPoolStats   bool
+	redisHits           float64
+	redisMisses         float64
+	redisTimeouts       float64
+	redisTotalConns     float64
+	redisIdleConns      float64
+	redisStaleConns     float64
 }
 
 func main() {
@@ -268,6 +407,7 @@ func loadConfig(args []string, lookup func(string) (string, bool), errOut io.Wri
 	failureRate := fs.Float64("failure-rate", cfg.failureRate, "approximate percentage [0-100] of task attempts that fail (env: PERF_FAILURE_RATE)")
 	rawURL := fs.String("url", cfg.baseURL, "GoTask base URL (env: PERF_URL)")
 	taskType := fs.String("type", cfg.taskType, "task type to submit (env: PERF_TASK_TYPE)")
+	backend := fs.String("backend", cfg.backend, "expected storage backend label (env: STORAGE_BACKEND; auto-detected from /health if unset)")
 	concurrency := fs.Int("concurrency", cfg.concurrency, "max concurrent HTTP submission requests (env: PERF_CONCURRENCY)")
 	pollConcurrency := fs.Int("poll-concurrency", cfg.pollConcurrency, "max concurrent task status polling requests; 0 = min(concurrency, 10) (env: PERF_POLL_CONCURRENCY)")
 	pollInterval := fs.Duration("poll-interval", cfg.pollInterval, "poll interval while waiting for task completion (env: PERF_POLL_INTERVAL)")
@@ -281,6 +421,7 @@ func loadConfig(args []string, lookup func(string) (string, bool), errOut io.Wri
 	cfg.duration = *duration
 	cfg.failureRate = *failureRate
 	cfg.taskType = strings.TrimSpace(*taskType)
+	cfg.backend = strings.ToLower(strings.TrimSpace(*backend))
 	cfg.concurrency = *concurrency
 	cfg.pollConcurrency = *pollConcurrency
 	cfg.pollInterval = *pollInterval
@@ -353,6 +494,9 @@ func applyEnvDefaults(lookup func(string) (string, bool), cfg *config) error {
 			return fmt.Errorf("invalid PERF_POLL_INTERVAL %q: %w", val, err)
 		}
 		cfg.pollInterval = v
+	}
+	if val, ok := lookupNonEmpty(lookup, "STORAGE_BACKEND"); ok {
+		cfg.backend = strings.ToLower(val)
 	}
 	return nil
 }
@@ -498,6 +642,10 @@ func runBenchmark(ctx context.Context, client *http.Client, cfg config) (results
 
 	runID := generateRunID()
 	endpoint := cfg.baseURL + "/tasks"
+	detectedBackend := fetchHealthBackend(ctx, client, cfg.baseURL)
+	if detectedBackend == "" {
+		detectedBackend = cfg.backend
+	}
 
 	startSnap, hasStartSnap := fetchMetricsSnapshot(ctx, client, cfg.baseURL, cfg.taskType)
 	sampler := startMetricsSampler(ctx, client, cfg.baseURL, cfg.taskType, cfg.metricsSampleInterval, startSnap, hasStartSnap)
@@ -548,6 +696,7 @@ func runBenchmark(ctx context.Context, client *http.Client, cfg config) (results
 	}
 
 	res := results{
+		storageBackend:          detectedBackend,
 		submitted:               len(allTasks),
 		completed:               stats.completed,
 		failed:                  stats.failed,
@@ -666,6 +815,33 @@ func runBenchmark(ctx context.Context, client *http.Client, cfg config) (results
 		res.avgMemoryBytes = memAvg
 		res.peakMemoryBytes = memPeak
 		res.memMetricLabel = memLabel
+	}
+
+	if dbPool, ok := computeDBPoolStats(allSnaps); ok {
+		res.hasDBStats = true
+		res.dbPool = dbPool
+	}
+
+	if dbOps, ok := computeDBOpStats(startSnap, hasStartSnap, endSnap, hasEndSnap); ok {
+		res.hasDBOpStats = true
+		res.dbOps = dbOps
+	}
+
+	if pgAct, ok := computePGActivityStats(allSnaps); ok {
+		res.hasPGActivity = true
+		res.pgActivity = pgAct
+	}
+
+	if redisPool, ok := computeRedisPoolStats(allSnaps); ok {
+		res.hasRedisPoolStats = true
+		res.redisPool = redisPool
+		if res.storageBackend == "" {
+			res.storageBackend = "redis"
+		}
+	} else if res.hasDBStats || res.hasPGActivity {
+		if res.storageBackend == "" {
+			res.storageBackend = "postgres"
+		}
 	}
 
 	return res, nil
@@ -1212,19 +1388,46 @@ func fetchMetricsSnapshot(ctx context.Context, client *http.Client, baseURL, tas
 	}
 
 	snap := parsePrometheusMetrics(string(body), time.Now(), taskType)
-	if !snap.hasCPU && !snap.hasMemory && !snap.hasTaskMetrics && !snap.hasExecHist {
+	if !snap.hasCPU && !snap.hasMemory && !snap.hasTaskMetrics && !snap.hasExecHist && !snap.hasDBStats && len(snap.dbOpHists) == 0 && !snap.hasPGActivity && !snap.hasRedisPoolStats {
 		return metricsSnapshot{}, false
 	}
 	return snap, true
+}
+
+func fetchHealthBackend(ctx context.Context, client *http.Client, baseURL string) string {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	var decoded struct {
+		Backend string `json:"backend"`
+	}
+	if err := doJSONRequest(reqCtx, client, http.MethodGet, baseURL+"/health", nil, nil, []int{http.StatusOK}, &decoded); err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(decoded.Backend))
 }
 
 func parsePrometheusMetrics(body string, now time.Time, targetTaskType string) metricsSnapshot {
 	snap := metricsSnapshot{
 		wallTime:    now,
 		execBuckets: make(map[float64]float64),
+		dbOpHists:   make(map[dbOpKey]*histSnapshot),
 	}
 	var fallbackSysMem float64
 	var hasFallbackSysMem bool
+
+	getOrCreateDBOpHist := func(op, phase string) *histSnapshot {
+		if phase == "" {
+			phase = "total"
+		}
+		k := dbOpKey{operation: op, phase: phase}
+		h, ok := snap.dbOpHists[k]
+		if !ok {
+			h = &histSnapshot{buckets: make(map[float64]float64)}
+			snap.dbOpHists[k] = h
+		}
+		return h
+	}
 
 	scanner := bufio.NewScanner(strings.NewReader(body))
 	for scanner.Scan() {
@@ -1288,6 +1491,75 @@ func parsePrometheusMetrics(body string, now time.Time, targetTaskType string) m
 					}
 				}
 			}
+		case "go_sql_max_open_connections":
+			snap.dbMaxOpenConns = val
+			snap.hasDBStats = true
+		case "go_sql_open_connections":
+			snap.dbOpenConns = val
+			snap.hasDBStats = true
+		case "go_sql_in_use_connections":
+			snap.dbInUseConns = val
+			snap.hasDBStats = true
+		case "go_sql_idle_connections":
+			snap.dbIdleConns = val
+			snap.hasDBStats = true
+		case "go_sql_wait_count_total":
+			snap.dbWaitCount = val
+			snap.hasDBStats = true
+		case "go_sql_wait_duration_seconds_total":
+			snap.dbWaitDurationSecs = val
+			snap.hasDBStats = true
+		case "go_sql_max_idle_closed_total":
+			snap.dbMaxIdleClosed = val
+			snap.hasDBStats = true
+		case "go_sql_max_idle_time_closed_total":
+			snap.dbMaxIdleTimeClosed = val
+			snap.hasDBStats = true
+		case "go_sql_max_lifetime_closed_total":
+			snap.dbMaxLifetimeClosed = val
+			snap.hasDBStats = true
+		case "db_operation_duration_seconds_count":
+			if op := labels["operation"]; op != "" {
+				getOrCreateDBOpHist(op, labels["phase"]).count = val
+			}
+		case "db_operation_duration_seconds_sum":
+			if op := labels["operation"]; op != "" {
+				getOrCreateDBOpHist(op, labels["phase"]).sumSeconds = val
+			}
+		case "db_operation_duration_seconds_bucket":
+			if op := labels["operation"]; op != "" {
+				if leStr, ok := labels["le"]; ok {
+					if le, err := parsePrometheusBucketBound(leStr); err == nil {
+						getOrCreateDBOpHist(op, labels["phase"]).buckets[le] = val
+					}
+				}
+			}
+		case "pg_stat_activity_sessions":
+			snap.pgActivity = append(snap.pgActivity, pgActivityRow{
+				state:         labels["state"],
+				waitEventType: labels["wait_event_type"],
+				waitEvent:     labels["wait_event"],
+				count:         int64(math.Round(val)),
+			})
+			snap.hasPGActivity = true
+		case "redis_pool_hits_total":
+			snap.redisHits = val
+			snap.hasRedisPoolStats = true
+		case "redis_pool_misses_total":
+			snap.redisMisses = val
+			snap.hasRedisPoolStats = true
+		case "redis_pool_timeouts_total":
+			snap.redisTimeouts = val
+			snap.hasRedisPoolStats = true
+		case "redis_pool_total_connections":
+			snap.redisTotalConns = val
+			snap.hasRedisPoolStats = true
+		case "redis_pool_idle_connections":
+			snap.redisIdleConns = val
+			snap.hasRedisPoolStats = true
+		case "redis_pool_stale_connections_total":
+			snap.redisStaleConns = val
+			snap.hasRedisPoolStats = true
 		}
 	}
 
@@ -1697,6 +1969,392 @@ func computeMemoryStats(snaps []metricsSnapshot) (avgBytes, peakBytes float64, l
 	return area / totalSecs, peak, label, true
 }
 
+func timeWeightedSnapshotAvg(snaps []metricsSnapshot, value func(metricsSnapshot) float64) float64 {
+	if len(snaps) == 0 {
+		return 0
+	}
+	if len(snaps) == 1 {
+		return value(snaps[0])
+	}
+	totalSecs := snaps[len(snaps)-1].wallTime.Sub(snaps[0].wallTime).Seconds()
+	if totalSecs <= 0 {
+		var sum float64
+		for _, s := range snaps {
+			sum += value(s)
+		}
+		return sum / float64(len(snaps))
+	}
+	var area float64
+	for i := 1; i < len(snaps); i++ {
+		dt := snaps[i].wallTime.Sub(snaps[i-1].wallTime).Seconds()
+		if dt > 0 {
+			area += 0.5 * (value(snaps[i-1]) + value(snaps[i])) * dt
+		}
+	}
+	return area / totalSecs
+}
+
+func nonNegDeltaInt64(end, start float64) int64 {
+	d := end - start
+	if d <= 0 {
+		return 0
+	}
+	return int64(math.Round(d))
+}
+
+func nonNegDeltaDuration(endSecs, startSecs float64) time.Duration {
+	d := endSecs - startSecs
+	if d <= 0 {
+		return 0
+	}
+	return time.Duration(math.Round(d * float64(time.Second)))
+}
+
+func computeDBPoolStats(snaps []metricsSnapshot) (dbPoolStats, bool) {
+	dbSnaps := make([]metricsSnapshot, 0, len(snaps))
+	for _, s := range snaps {
+		if s.hasDBStats {
+			dbSnaps = append(dbSnaps, s)
+		}
+	}
+	if len(dbSnaps) == 0 {
+		return dbPoolStats{}, false
+	}
+
+	first := dbSnaps[0]
+	last := dbSnaps[len(dbSnaps)-1]
+
+	out := dbPoolStats{
+		maxOpenConns:      int(math.Round(last.dbMaxOpenConns)),
+		avgOpenConns:      timeWeightedSnapshotAvg(dbSnaps, func(s metricsSnapshot) float64 { return s.dbOpenConns }),
+		avgInUseConns:     timeWeightedSnapshotAvg(dbSnaps, func(s metricsSnapshot) float64 { return s.dbInUseConns }),
+		avgIdleConns:      timeWeightedSnapshotAvg(dbSnaps, func(s metricsSnapshot) float64 { return s.dbIdleConns }),
+		minIdleConns:      int(math.Round(first.dbIdleConns)),
+		waitCountDelta:    nonNegDeltaInt64(last.dbWaitCount, first.dbWaitCount),
+		waitDurationDelta: nonNegDeltaDuration(last.dbWaitDurationSecs, first.dbWaitDurationSecs),
+		maxIdleClosed:     nonNegDeltaInt64(last.dbMaxIdleClosed, first.dbMaxIdleClosed),
+		maxIdleTimeClosed: nonNegDeltaInt64(last.dbMaxIdleTimeClosed, first.dbMaxIdleTimeClosed),
+		maxLifetimeClosed: nonNegDeltaInt64(last.dbMaxLifetimeClosed, first.dbMaxLifetimeClosed),
+		samples:           make([]dbPoolSample, 0, len(dbSnaps)),
+	}
+
+	for i, s := range dbSnaps {
+		maxOpen := int(math.Round(s.dbMaxOpenConns))
+		open := int(math.Round(s.dbOpenConns))
+		inUse := int(math.Round(s.dbInUseConns))
+		idle := int(math.Round(s.dbIdleConns))
+
+		if maxOpen > out.maxOpenConns {
+			out.maxOpenConns = maxOpen
+		}
+		if open > out.peakOpenConns {
+			out.peakOpenConns = open
+		}
+		if inUse > out.peakInUseConns {
+			out.peakInUseConns = inUse
+		}
+		if idle < out.minIdleConns {
+			out.minIdleConns = idle
+		}
+		if idle > out.peakIdleConns {
+			out.peakIdleConns = idle
+		}
+
+		var waitCntDelta int64
+		var waitDurDelta time.Duration
+		if i > 0 {
+			prev := dbSnaps[i-1]
+			waitCntDelta = nonNegDeltaInt64(s.dbWaitCount, prev.dbWaitCount)
+			waitDurDelta = nonNegDeltaDuration(s.dbWaitDurationSecs, prev.dbWaitDurationSecs)
+		}
+
+		out.samples = append(out.samples, dbPoolSample{
+			elapsed:           s.wallTime.Sub(first.wallTime),
+			maxOpen:           maxOpen,
+			open:              open,
+			inUse:             inUse,
+			idle:              idle,
+			waitCountTotal:    int64(math.Round(s.dbWaitCount)),
+			waitCountDelta:    waitCntDelta,
+			waitDurationTotal: time.Duration(math.Round(s.dbWaitDurationSecs * float64(time.Second))),
+			waitDurationDelta: waitDurDelta,
+		})
+	}
+
+	return out, true
+}
+
+var trackedDBOperations = []struct {
+	key   string
+	label string
+}{
+	{key: "create_or_get", label: "CreateOrGet"},
+	{key: "claim_next", label: "ClaimNext"},
+	{key: "complete", label: "Task completion"},
+	{key: "renew_lease", label: "Heartbeat renewal"},
+}
+
+var trackedDBPhases = []string{"conn_acquire", "query_exec", "total"}
+
+func computeDBOpPhaseStats(startH, endH *histSnapshot, phase string) dbOpPhaseStats {
+	entry := dbOpPhaseStats{phase: phase}
+	if endH == nil {
+		return entry
+	}
+	var startCount, startSum float64
+	var startBuckets map[float64]float64
+	if startH != nil {
+		startCount = startH.count
+		startSum = startH.sumSeconds
+		startBuckets = startH.buckets
+	}
+	deltaCount := math.Max(0, endH.count-startCount)
+	deltaSum := math.Max(0, endH.sumSeconds-startSum)
+	count := int64(math.Round(deltaCount))
+	entry.count = count
+	if count > 0 {
+		entry.totalTime = time.Duration(math.Round(deltaSum * float64(time.Second)))
+		entry.avg = time.Duration(math.Round((deltaSum / float64(count)) * float64(time.Second)))
+		if p50Sec, ok := histogramQuantile(startBuckets, endH.buckets, 0.50); ok {
+			entry.p50 = time.Duration(math.Round(p50Sec * float64(time.Second)))
+		}
+		if p95Sec, ok := histogramQuantile(startBuckets, endH.buckets, 0.95); ok {
+			entry.p95 = time.Duration(math.Round(p95Sec * float64(time.Second)))
+		}
+		if p99Sec, ok := histogramQuantile(startBuckets, endH.buckets, 0.99); ok {
+			entry.p99 = time.Duration(math.Round(p99Sec * float64(time.Second)))
+		}
+	}
+	return entry
+}
+
+func computeDBOpStats(
+	startSnap metricsSnapshot,
+	hasStartSnap bool,
+	endSnap metricsSnapshot,
+	hasEndSnap bool,
+) ([]dbOpLatencyStats, bool) {
+	hasAny := (hasEndSnap && len(endSnap.dbOpHists) > 0) || (hasStartSnap && len(startSnap.dbOpHists) > 0)
+	if !hasAny || !hasEndSnap {
+		return nil, false
+	}
+
+	stats := make([]dbOpLatencyStats, 0, len(trackedDBOperations))
+	for _, op := range trackedDBOperations {
+		phases := make([]dbOpPhaseStats, 0, len(trackedDBPhases))
+		for _, phase := range trackedDBPhases {
+			k := dbOpKey{operation: op.key, phase: phase}
+			var startH *histSnapshot
+			if hasStartSnap {
+				startH = startSnap.dbOpHists[k]
+			}
+			endH := endSnap.dbOpHists[k]
+			phases = append(phases, computeDBOpPhaseStats(startH, endH, phase))
+		}
+		stats = append(stats, dbOpLatencyStats{
+			operation: op.key,
+			label:     op.label,
+			phases:    phases,
+		})
+	}
+
+	return stats, true
+}
+
+func computePGActivityStats(snaps []metricsSnapshot) (pgActivityStats, bool) {
+	pgSnaps := make([]metricsSnapshot, 0, len(snaps))
+	for _, s := range snaps {
+		if s.hasPGActivity {
+			pgSnaps = append(pgSnaps, s)
+		}
+	}
+	if len(pgSnaps) == 0 {
+		return pgActivityStats{}, false
+	}
+
+	firstTime := pgSnaps[0].wallTime
+	n := float64(len(pgSnaps))
+
+	var out pgActivityStats
+	var sumTotal, sumRunning, sumLock, sumOther, sumIdle, sumIdleTx int64
+	eventTotals := make(map[string]int64)
+	eventPeaks := make(map[string]int64)
+
+	for _, s := range pgSnaps {
+		var sampleTotal, sampleRunning, sampleLock, sampleOther, sampleIdle, sampleIdleTx int64
+		sampleEvents := make(map[string]int64)
+
+		for _, row := range s.pgActivity {
+			sampleTotal += row.count
+			switch {
+			case row.state == "active" && row.waitEventType == "":
+				sampleRunning += row.count
+			case row.state == "active" && row.waitEventType == "Lock":
+				sampleLock += row.count
+				ev := formatPGWaitEvent(row.waitEventType, row.waitEvent)
+				sampleEvents[ev] += row.count
+			case row.state == "active":
+				sampleOther += row.count
+				ev := formatPGWaitEvent(row.waitEventType, row.waitEvent)
+				sampleEvents[ev] += row.count
+			case row.state == "idle":
+				sampleIdle += row.count
+			case strings.HasPrefix(row.state, "idle in transaction"):
+				sampleIdleTx += row.count
+			}
+		}
+
+		sumTotal += sampleTotal
+		sumRunning += sampleRunning
+		sumLock += sampleLock
+		sumOther += sampleOther
+		sumIdle += sampleIdle
+		sumIdleTx += sampleIdleTx
+
+		if sampleTotal > out.peakTotal {
+			out.peakTotal = sampleTotal
+		}
+		if sampleRunning > out.peakRunning {
+			out.peakRunning = sampleRunning
+		}
+		if sampleLock > out.peakLockWait {
+			out.peakLockWait = sampleLock
+		}
+		if sampleOther > out.peakOtherWait {
+			out.peakOtherWait = sampleOther
+		}
+		if sampleIdle > out.peakIdle {
+			out.peakIdle = sampleIdle
+		}
+		if sampleIdleTx > out.peakIdleInTx {
+			out.peakIdleInTx = sampleIdleTx
+		}
+
+		for ev, cnt := range sampleEvents {
+			eventTotals[ev] += cnt
+			if cnt > eventPeaks[ev] {
+				eventPeaks[ev] = cnt
+			}
+		}
+
+		out.samples = append(out.samples, pgActivitySample{
+			elapsed:    s.wallTime.Sub(firstTime),
+			total:      sampleTotal,
+			running:    sampleRunning,
+			lockWait:   sampleLock,
+			otherWait:  sampleOther,
+			idle:       sampleIdle,
+			idleInTx:   sampleIdleTx,
+			waitEvents: formatSampleWaitEvents(sampleEvents),
+		})
+	}
+
+	out.avgTotal = float64(sumTotal) / n
+	out.avgRunning = float64(sumRunning) / n
+	out.avgLockWait = float64(sumLock) / n
+	out.avgOtherWait = float64(sumOther) / n
+	out.avgIdle = float64(sumIdle) / n
+	out.avgIdleInTx = float64(sumIdleTx) / n
+
+	if len(eventTotals) > 0 {
+		out.waitEvents = make([]pgWaitEventSummary, 0, len(eventTotals))
+		for ev, tot := range eventTotals {
+			out.waitEvents = append(out.waitEvents, pgWaitEventSummary{
+				name: ev,
+				avg:  float64(tot) / n,
+				peak: eventPeaks[ev],
+			})
+		}
+		sort.Slice(out.waitEvents, func(i, j int) bool {
+			if out.waitEvents[i].avg != out.waitEvents[j].avg {
+				return out.waitEvents[i].avg > out.waitEvents[j].avg
+			}
+			return out.waitEvents[i].name < out.waitEvents[j].name
+		})
+	}
+
+	return out, true
+}
+
+func computeRedisPoolStats(snaps []metricsSnapshot) (redisPoolStats, bool) {
+	rSnaps := make([]metricsSnapshot, 0, len(snaps))
+	for _, s := range snaps {
+		if s.hasRedisPoolStats {
+			rSnaps = append(rSnaps, s)
+		}
+	}
+	if len(rSnaps) == 0 {
+		return redisPoolStats{}, false
+	}
+
+	first := rSnaps[0]
+	last := rSnaps[len(rSnaps)-1]
+
+	out := redisPoolStats{
+		hitsDelta:       nonNegDeltaInt64(last.redisHits, first.redisHits),
+		missesDelta:     nonNegDeltaInt64(last.redisMisses, first.redisMisses),
+		timeoutsDelta:   nonNegDeltaInt64(last.redisTimeouts, first.redisTimeouts),
+		staleConnsDelta: nonNegDeltaInt64(last.redisStaleConns, first.redisStaleConns),
+		avgTotalConns:   timeWeightedSnapshotAvg(rSnaps, func(s metricsSnapshot) float64 { return s.redisTotalConns }),
+		avgIdleConns:    timeWeightedSnapshotAvg(rSnaps, func(s metricsSnapshot) float64 { return s.redisIdleConns }),
+		minIdleConns:    int(math.Round(first.redisIdleConns)),
+	}
+
+	for _, s := range rSnaps {
+		total := int(math.Round(s.redisTotalConns))
+		idle := int(math.Round(s.redisIdleConns))
+		if total > out.peakTotalConns {
+			out.peakTotalConns = total
+		}
+		if idle < out.minIdleConns {
+			out.minIdleConns = idle
+		}
+		if idle > out.peakIdleConns {
+			out.peakIdleConns = idle
+		}
+	}
+
+	return out, true
+}
+
+func formatPGWaitEvent(waitType, waitEvent string) string {
+	switch {
+	case waitType != "" && waitEvent != "":
+		return waitType + ":" + waitEvent
+	case waitType != "":
+		return waitType
+	case waitEvent != "":
+		return waitEvent
+	default:
+		return "unknown"
+	}
+}
+
+func formatSampleWaitEvents(events map[string]int64) string {
+	if len(events) == 0 {
+		return "-"
+	}
+	type kv struct {
+		name  string
+		count int64
+	}
+	items := make([]kv, 0, len(events))
+	for k, v := range events {
+		items = append(items, kv{name: k, count: v})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].count != items[j].count {
+			return items[i].count > items[j].count
+		}
+		return items[i].name < items[j].name
+	})
+	parts := make([]string, len(items))
+	for i, it := range items {
+		parts[i] = fmt.Sprintf("%s=%d", it.name, it.count)
+	}
+	return strings.Join(parts, ", ")
+}
+
 func doJSONRequest(
 	ctx context.Context,
 	client *http.Client,
@@ -1820,6 +2478,9 @@ func printResults(out io.Writer, res results) {
 
 	fmt.Fprintln(out, "Performance Test Results")
 	fmt.Fprintln(out, "-------------------------")
+	if res.storageBackend != "" {
+		fmt.Fprintf(out, "Storage backend:           %s\n", res.storageBackend)
+	}
 	fmt.Fprintf(out, "Tasks submitted:           %d\n", res.submitted)
 	fmt.Fprintf(out, "Tasks completed:           %d\n", res.completed)
 	fmt.Fprintf(out, "Tasks failed:              %d\n", res.failed)
@@ -1831,14 +2492,17 @@ func printResults(out io.Writer, res results) {
 
 	if res.hasLatency {
 		fmt.Fprintf(out, "Avg latency:               %.2f ms\n", ms(res.latency.avg))
+		fmt.Fprintf(out, "P50 latency:               %.2f ms\n", ms(res.latency.p50))
 		fmt.Fprintf(out, "P95 latency:               %.2f ms\n", ms(res.latency.p95))
 		fmt.Fprintf(out, "P99 latency:               %.2f ms\n", ms(res.latency.p99))
 	} else if res.hasObservedLatency {
 		fmt.Fprintf(out, "Avg latency:               %.2f ms\n", ms(res.observedLatency.avg))
+		fmt.Fprintf(out, "P50 latency:               %.2f ms\n", ms(res.observedLatency.p50))
 		fmt.Fprintf(out, "P95 latency:               %.2f ms\n", ms(res.observedLatency.p95))
 		fmt.Fprintf(out, "P99 latency:               %.2f ms\n", ms(res.observedLatency.p99))
 	} else {
 		fmt.Fprintln(out, "Avg latency:               N/A")
+		fmt.Fprintln(out, "P50 latency:               N/A")
 		fmt.Fprintln(out, "P95 latency:               N/A")
 		fmt.Fprintln(out, "P99 latency:               N/A")
 	}
@@ -1855,6 +2519,111 @@ func printResults(out io.Writer, res results) {
 		fmt.Fprintf(out, "Memory utilization:        %.2f MiB (peak: %.2f MiB)\n", res.avgMemoryBytes/mib, res.peakMemoryBytes/mib)
 	} else {
 		fmt.Fprintln(out, "Memory utilization:        N/A")
+	}
+
+	if res.hasDBStats {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Database Pool Stats")
+		fmt.Fprintln(out, "-------------------")
+		fmt.Fprintf(out, "Max open connections:      %d\n", res.dbPool.maxOpenConns)
+		fmt.Fprintf(out, "Open connections:          avg %.2f (peak: %d)\n", res.dbPool.avgOpenConns, res.dbPool.peakOpenConns)
+		fmt.Fprintf(out, "In-use connections:        avg %.2f (peak: %d)\n", res.dbPool.avgInUseConns, res.dbPool.peakInUseConns)
+		fmt.Fprintf(out, "Idle connections:          avg %.2f (min: %d, peak: %d)\n", res.dbPool.avgIdleConns, res.dbPool.minIdleConns, res.dbPool.peakIdleConns)
+		if res.dbPool.waitCountDelta > 0 {
+			avgWait := time.Duration(int64(res.dbPool.waitDurationDelta) / res.dbPool.waitCountDelta)
+			fmt.Fprintf(out, "Connection waits:          %d (total: %.2f ms, avg/wait: %.2f ms)\n",
+				res.dbPool.waitCountDelta, ms(res.dbPool.waitDurationDelta), ms(avgWait))
+		} else {
+			fmt.Fprintf(out, "Connection waits:          0 (total: %.2f ms)\n", ms(res.dbPool.waitDurationDelta))
+		}
+		fmt.Fprintf(out, "Connections closed:        max_idle=%d, max_idle_time=%d, max_lifetime=%d\n",
+			res.dbPool.maxIdleClosed, res.dbPool.maxIdleTimeClosed, res.dbPool.maxLifetimeClosed)
+
+		if len(res.dbPool.samples) > 0 {
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "Database Pool Samples (1s)")
+			fmt.Fprintln(out, "  Elapsed   Open  InUse  Idle  MaxOpen  WaitCount(+d)     WaitTime(+d)")
+			for _, s := range res.dbPool.samples {
+				fmt.Fprintf(out, "  %6.1fs  %5d  %5d  %4d  %7d  %7d (%+d)  %7.2fms (%+.2fms)\n",
+					s.elapsed.Seconds(), s.open, s.inUse, s.idle, s.maxOpen,
+					s.waitCountTotal, s.waitCountDelta, ms(s.waitDurationTotal), ms(s.waitDurationDelta))
+			}
+		}
+	}
+
+	if res.hasRedisPoolStats {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "Redis Pool Stats")
+		fmt.Fprintln(out, "----------------")
+		fmt.Fprintf(out, "Total connections:         avg %.2f (peak: %d)\n", res.redisPool.avgTotalConns, res.redisPool.peakTotalConns)
+		fmt.Fprintf(out, "Idle connections:          avg %.2f (min: %d, peak: %d)\n", res.redisPool.avgIdleConns, res.redisPool.minIdleConns, res.redisPool.peakIdleConns)
+		fmt.Fprintf(out, "Pool hits / misses:        %d hits, %d misses\n", res.redisPool.hitsDelta, res.redisPool.missesDelta)
+		fmt.Fprintf(out, "Pool timeouts / stale:     %d timeouts, %d stale closed\n", res.redisPool.timeoutsDelta, res.redisPool.staleConnsDelta)
+	}
+
+	if res.hasDBOpStats {
+		fmt.Fprintln(out)
+		if res.storageBackend == "redis" {
+			fmt.Fprintln(out, "Redis Operation Latencies")
+			fmt.Fprintln(out, "-------------------------")
+		} else {
+			fmt.Fprintln(out, "Database Operation Latencies")
+			fmt.Fprintln(out, "----------------------------")
+		}
+		for _, op := range res.dbOps {
+			fmt.Fprintf(out, "  %s:\n", op.label)
+			hasAnyPhase := false
+			for _, p := range op.phases {
+				if p.count > 0 {
+					hasAnyPhase = true
+					break
+				}
+			}
+			if !hasAnyPhase {
+				fmt.Fprintf(out, "    0 ops\n")
+				continue
+			}
+			for _, p := range op.phases {
+				phaseLabel := p.phase + ":"
+				if p.count == 0 {
+					fmt.Fprintf(out, "    %-14s %7d ops\n", phaseLabel, 0)
+					continue
+				}
+				fmt.Fprintf(out, "    %-14s %7d ops | total %7.2f s | avg %8.3f ms | p50 %8.3f ms | p95 %8.3f ms | p99 %8.3f ms\n",
+					phaseLabel, p.count, p.totalTime.Seconds(), ms(p.avg), ms(p.p50), ms(p.p95), ms(p.p99))
+			}
+		}
+	}
+
+	if res.hasPGActivity {
+		fmt.Fprintln(out)
+		fmt.Fprintln(out, "PostgreSQL pg_stat_activity Summary (1s samples)")
+		fmt.Fprintln(out, "------------------------------------------------")
+		fmt.Fprintf(out, "Total client sessions:     avg %.2f (peak: %d)\n", res.pgActivity.avgTotal, res.pgActivity.peakTotal)
+		fmt.Fprintf(out, "Active (executing SQL):    avg %.2f (peak: %d)\n", res.pgActivity.avgRunning, res.pgActivity.peakRunning)
+		fmt.Fprintf(out, "Active (waiting on locks): avg %.2f (peak: %d)\n", res.pgActivity.avgLockWait, res.pgActivity.peakLockWait)
+		fmt.Fprintf(out, "Active (other waits):      avg %.2f (peak: %d)\n", res.pgActivity.avgOtherWait, res.pgActivity.peakOtherWait)
+		fmt.Fprintf(out, "Idle:                      avg %.2f (peak: %d)\n", res.pgActivity.avgIdle, res.pgActivity.peakIdle)
+		fmt.Fprintf(out, "Idle in transaction:       avg %.2f (peak: %d)\n", res.pgActivity.avgIdleInTx, res.pgActivity.peakIdleInTx)
+		if len(res.pgActivity.waitEvents) > 0 {
+			parts := make([]string, len(res.pgActivity.waitEvents))
+			for i, ev := range res.pgActivity.waitEvents {
+				parts[i] = fmt.Sprintf("%s (avg %.2f, peak %d)", ev.name, ev.avg, ev.peak)
+			}
+			fmt.Fprintf(out, "Active wait events:        %s\n", strings.Join(parts, ", "))
+		} else {
+			fmt.Fprintln(out, "Active wait events:        none")
+		}
+
+		if len(res.pgActivity.samples) > 0 {
+			fmt.Fprintln(out)
+			fmt.Fprintln(out, "PostgreSQL pg_stat_activity Samples (1s)")
+			fmt.Fprintln(out, "  Elapsed  Total  Running  LockWait  OtherWait  Idle  IdleTx  WaitEvents")
+			for _, s := range res.pgActivity.samples {
+				fmt.Fprintf(out, "  %6.1fs  %5d  %7d  %8d  %9d  %4d  %6d  %s\n",
+					s.elapsed.Seconds(), s.total, s.running, s.lockWait, s.otherWait, s.idle, s.idleInTx, s.waitEvents)
+			}
+		}
 	}
 }
 

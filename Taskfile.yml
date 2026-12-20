@@ -18,6 +18,21 @@ tasks:
     cmds:
       - docker compose exec postgres pg_isready -U "{{.POSTGRES_USER}}" -d "{{.POSTGRES_DB}}"
 
+  redis-up:
+    desc: Start Redis
+    cmds:
+      - docker compose up -d redis
+
+  redis-down:
+    desc: Stop Redis without deleting data
+    cmds:
+      - docker compose stop redis
+
+  redis-status:
+    desc: Check whether Redis is ready
+    cmds:
+      - docker compose exec redis redis-cli ping
+
   migrate-up:
     desc: Apply all pending migrations
     deps: [db-up]
@@ -45,8 +60,16 @@ tasks:
       - go test -race ./...
 
   run:
-    desc: Run the GoTask application
+    desc: Run the GoTask application (PostgreSQL)
     deps: [db-up]
+    cmds:
+      - go run ./cmd/gotask/
+
+  run-redis:
+    desc: Run the GoTask application with Redis
+    deps: [redis-up]
+    env:
+      STORAGE_BACKEND: redis
     cmds:
       - go run ./cmd/gotask/
 

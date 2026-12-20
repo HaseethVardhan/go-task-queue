@@ -37,6 +37,7 @@ type Handler struct {
 	taskService         TaskSubmitter
 	taskGetter          TaskGetter
 	metricsHandler      http.Handler
+	backend             string
 	maxRequestBodyBytes int64
 	defaultDLQLimit     int
 	maxDLQLimit         int
@@ -63,6 +64,12 @@ func NewHandler(taskService TaskSubmitter, taskGetter TaskGetter) *Handler {
 
 func (h *Handler) WithMetricsHandler(metricsHandler http.Handler) *Handler {
 	h.metricsHandler = metricsHandler
+	return h
+}
+
+// WithBackend sets the storage backend name included in GET /health responses.
+func (h *Handler) WithBackend(backend string) *Handler {
+	h.backend = strings.TrimSpace(backend)
 	return h
 }
 
@@ -105,9 +112,13 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 }
 
 func (h *Handler) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]string{
+	resp := map[string]string{
 		"status": "ok",
-	})
+	}
+	if h.backend != "" {
+		resp["backend"] = h.backend
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 type submitTaskRequest struct {
