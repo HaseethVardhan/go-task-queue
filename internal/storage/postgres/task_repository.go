@@ -97,7 +97,7 @@ func nullableString(s string) sql.NullString {
 	return sql.NullString{String: s, Valid: true}
 }
 
-const taskColumns = `id, type, payload, status, attempts, available_at, last_error, last_attempt_at, worker_id, lease_expires_at, fencing_token, idempotency_key`
+const taskColumns = `id, type, payload, status, attempts, available_at, last_error, last_attempt_at, worker_id, lease_expires_at, fencing_token, idempotency_key, created_at, completed_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -121,6 +121,8 @@ func scanTask(scanner rowScanner, extraDest ...any) (task.Task, error) {
 		&t.LeaseExpiresAt,
 		&t.FencingToken,
 		&idempotencyKey,
+		&t.CreatedAt,
+		&t.CompletedAt,
 	}
 	dest = append(dest, extraDest...)
 
@@ -316,7 +318,8 @@ func (r *TaskRepository) RetryFailed(ctx context.Context, id string) (task.Task,
 			    attempts = 0,
 			    available_at = NOW(),
 			    worker_id = NULL,
-			    lease_expires_at = NULL
+			    lease_expires_at = NULL,
+			    completed_at = NULL
 			WHERE id = $1
 			  AND status = $3
 			RETURNING `+taskColumns,
@@ -362,6 +365,7 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 			SET status = 'failed',
 			    worker_id = NULL,
 			    lease_expires_at = NULL,
+			    completed_at = NOW(),
 			    last_error = COALESCE(last_error, 'max attempts exhausted: lease expired')
 			WHERE id IN (
 				SELECT id
@@ -371,7 +375,7 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 				  AND attempts >= $3
 				FOR UPDATE SKIP LOCKED
 			)
-			RETURNING id, type, attempts, last_error
+			RETURNING id, type, attempts, last_error, created_at, completed_at
 		),
 		next_task AS (
 			SELECT id, status AS prev_status
@@ -414,12 +418,14 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 				tasks.lease_expires_at,
 				tasks.fencing_token,
 				tasks.idempotency_key,
+				tasks.created_at,
+				tasks.completed_at,
 				(next_task.prev_status = 'processing') AS lease_recovered
 		)
 		SELECT
 			id, type, payload, status, attempts, available_at, last_error,
 			last_attempt_at, worker_id, lease_expires_at, fencing_token,
-			idempotency_key,
+			idempotency_key, created_at, completed_at,
 			false AS is_exhausted_fail,
 			lease_recovered
 		FROM claimed
@@ -428,7 +434,7 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 			id, type, '{}'::jsonb AS payload, ''::text AS status, attempts,
 			NOW() AS available_at, last_error, NULL::timestamptz AS last_attempt_at,
 			NULL::text AS worker_id, NULL::timestamptz AS lease_expires_at, 0::bigint AS fencing_token,
-			NULL::text AS idempotency_key,
+			NULL::text AS idempotency_key, created_at, completed_at,
 			true AS is_exhausted_fail,
 			false AS lease_recovered
 		FROM failed_exhausted
@@ -552,7 +558,8 @@ func (r *TaskRepository) Complete(ctx context.Context, id string, workerID strin
 		SET status = 'completed',
 		    last_error = NULL,
 		    worker_id = NULL,
-		    lease_expires_at = NULL
+		    lease_expires_at = NULL,
+		    completed_at = NOW()
 		WHERE id = $1
 		  AND status = 'processing'
 		  AND worker_id = $2
@@ -596,7 +603,8 @@ func (r *TaskRepository) Fail(ctx context.Context, id string, workerID string, f
 		SET status = 'failed',
 		    last_error = COALESCE($4, last_error),
 		    worker_id = NULL,
-		    lease_expires_at = NULL
+		    lease_expires_at = NULL,
+		    completed_at = NOW()
 		WHERE id = $1
 		  AND status = 'processing'
 		  AND worker_id = $2

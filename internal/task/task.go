@@ -41,4 +41,6 @@ type Task struct {
 	WorkerID       *string         `json:"worker_id,omitempty"`
 	LeaseExpiresAt *time.Time      `json:"lease_expires_at,omitempty"`
 	FencingToken   int64           `json:"fencing_token,omitempty"`
+	CreatedAt      *time.Time      `json:"created_at,omitempty"`
+	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
 }

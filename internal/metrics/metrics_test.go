@@ -46,6 +46,9 @@ func TestCollector_RecordsAndExposesAllMetrics(t *testing.T) {
 		`queue_oldest_pending_age_seconds 12.5`,
 		`workers_busy 1`,
 		`worker_lease_recoveries_total 1`,
+		`process_cpu_seconds_total`,
+		`process_resident_memory_bytes`,
+		`go_sched_gomaxprocs_threads`,
 	}
 
 	for _, want := range expectedSubstrings {

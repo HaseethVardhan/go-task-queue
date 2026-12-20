@@ -88,9 +88,9 @@ Built-in simulated task types (`internal/simulation`): `email.send`, `report.gen
 task test
 task test-race
 
-# Run the built-in load benchmark against a running server
-go run ./cmd/performance/ -tasks 5000 -url http://localhost:8080
-go run ./cmd/performance/ -tasks 1000 -type hash.sha256 -url http://localhost:8080
+# Run the built-in load benchmark against a running server (defaults to hash.sha256 and reads .env / env vars)
+go run ./cmd/performance/
+go run ./cmd/performance/ -tasks 5000 -tasks-per-sec 100 -duration 30s -failure-rate 10 -url http://localhost:8080
 ```
 
 ## Project Structure
