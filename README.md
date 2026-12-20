@@ -93,6 +93,56 @@ go run ./cmd/performance/
 go run ./cmd/performance/ -tasks 5000 -tasks-per-sec 100 -duration 30s -failure-rate 10 -url http://localhost:8080
 ```
 
+## Profiling (pprof)
+
+GoTask supports Go's built-in `net/http/pprof` endpoints on a dedicated localhost-only HTTP server (`127.0.0.1:6060` by default), separate from the public GoTask API server.
+
+Enable profiling via environment variables (in `.env` or your shell):
+
+```powershell
+$env:PPROF_ENABLED="true"
+$env:PPROF_ADDR="127.0.0.1:6060"
+$env:PPROF_MUTEX_ENABLED="false"
+$env:PPROF_BLOCK_ENABLED="false"
+go run ./cmd/gotask/
+```
+
+> **Note:** Mutex and block profiling are disabled by default to avoid extra runtime overhead. Set `PPROF_MUTEX_ENABLED=true` before collecting mutex profiles and `PPROF_BLOCK_ENABLED=true` before collecting block profiles.
+
+### Collecting Profiles (PowerShell)
+
+**CPU profile (60 seconds):**
+```powershell
+go tool pprof -seconds=60 http://localhost:6060/debug/pprof/profile
+```
+
+**Heap profile:**
+```powershell
+go tool pprof http://localhost:6060/debug/pprof/heap
+```
+
+**Goroutine profile:**
+```powershell
+Invoke-WebRequest http://localhost:6060/debug/pprof/goroutine?debug=1 -OutFile goroutines.txt
+```
+
+**Mutex profile (requires `PPROF_MUTEX_ENABLED=true`):**
+```powershell
+go tool pprof http://localhost:6060/debug/pprof/mutex
+```
+
+**Block profile (requires `PPROF_BLOCK_ENABLED=true`):**
+```powershell
+go tool pprof http://localhost:6060/debug/pprof/block
+```
+
+### Basic `pprof` Interactive Commands
+
+- `top` — show functions consuming the most flat (self) CPU/memory/time.
+- `top -cum` — sort by cumulative usage (including callees).
+- `list functionName` — show line-by-line annotated source for functions matching `functionName`.
+- `web` — open a visual call graph in your browser (requires [Graphviz](https://graphviz.org/) installed and on `PATH`).
+
 ## Project Structure
 
 ```text

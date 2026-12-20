@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"log/slog"
+	"net"
 	"os"
 	"strconv"
 	"strings"
@@ -51,6 +52,12 @@ type Config struct {
 
 	// Simulation
 	HashIterations int
+
+	// Profiling (pprof)
+	PprofEnabled      bool
+	PprofAddr         string
+	PprofMutexEnabled bool
+	PprofBlockEnabled bool
 }
 
 // Default returns a Config populated with safe default values.
@@ -85,6 +92,11 @@ func Default() Config {
 		MetricsQueryTimeout:    3 * time.Second,
 
 		HashIterations: 600_000,
+
+		PprofEnabled:      false,
+		PprofAddr:         "127.0.0.1:6060",
+		PprofMutexEnabled: false,
+		PprofBlockEnabled: false,
 	}
 }
 
@@ -184,6 +196,19 @@ func LoadFromLookup(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, err
 	}
 
+	if err := parseBool(lookup, "PPROF_ENABLED", &cfg.PprofEnabled); err != nil {
+		return Config{}, err
+	}
+	if val, ok := lookupNonEmpty(lookup, "PPROF_ADDR"); ok {
+		cfg.PprofAddr = val
+	}
+	if err := parseBool(lookup, "PPROF_MUTEX_ENABLED", &cfg.PprofMutexEnabled); err != nil {
+		return Config{}, err
+	}
+	if err := parseBool(lookup, "PPROF_BLOCK_ENABLED", &cfg.PprofBlockEnabled); err != nil {
+		return Config{}, err
+	}
+
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}
@@ -275,6 +300,10 @@ func (c Config) Validate() error {
 		return fmt.Errorf("HASH_ITERATIONS must be greater than 0")
 	}
 
+	if err := validateLoopbackAddr(c.PprofAddr); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -347,5 +376,36 @@ func parseDuration(lookup func(string) (string, bool), key string, dst *time.Dur
 		return fmt.Errorf("invalid %s %q: %w", key, raw, err)
 	}
 	*dst = v
+	return nil
+}
+
+func parseBool(lookup func(string) (string, bool), key string, dst *bool) error {
+	raw, ok := lookupNonEmpty(lookup, key)
+	if !ok {
+		return nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return fmt.Errorf("invalid %s %q: %w", key, raw, err)
+	}
+	*dst = v
+	return nil
+}
+
+func validateLoopbackAddr(addr string) error {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("PPROF_ADDR %q must be in host:port format: %w", addr, err)
+	}
+	if strings.TrimSpace(port) == "" {
+		return fmt.Errorf("PPROF_ADDR %q must include a port", addr)
+	}
+	if strings.EqualFold(host, "localhost") {
+		return nil
+	}
+	ip := net.ParseIP(host)
+	if ip == nil || !ip.IsLoopback() {
+		return fmt.Errorf("PPROF_ADDR %q must bind to localhost or a loopback address (e.g. 127.0.0.1:6060)", addr)
+	}
 	return nil
 }

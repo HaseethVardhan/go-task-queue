@@ -125,7 +125,15 @@ func main() {
 		)
 	}
 
-	exitCode := runLifecycle(
+	pprofSrv, err := newPprofServer(cfg, logger)
+	if err != nil {
+		logger.Error("Start pprof server",
+			slog.String("addr", cfg.PprofAddr),
+			slog.String(logging.FieldError, err.Error()),
+		)
+	}
+
+	exitCode := runLifecycleWithPprof(
 		signalCtx,
 		stop,
 		logger,
@@ -138,6 +146,7 @@ func main() {
 		},
 		db,
 		cfg.HTTPShutdownTimeout,
+		pprofSrv,
 	)
 
 	if exitCode != 0 {
@@ -156,6 +165,34 @@ func runLifecycle(
 	refresher func(context.Context),
 	db io.Closer,
 	httpShutdownTimeout time.Duration,
+) int {
+	return runLifecycleWithPprof(
+		signalCtx,
+		stop,
+		logger,
+		server,
+		ln,
+		apiHandler,
+		workers,
+		refresher,
+		db,
+		httpShutdownTimeout,
+		nil,
+	)
+}
+
+func runLifecycleWithPprof(
+	signalCtx context.Context,
+	stop context.CancelFunc,
+	logger *slog.Logger,
+	server *http.Server,
+	ln net.Listener,
+	apiHandler shutdownHandler,
+	workers []*worker.Worker,
+	refresher func(context.Context),
+	db io.Closer,
+	httpShutdownTimeout time.Duration,
+	pprofSrv *pprofServer,
 ) int {
 	if logger == nil {
 		logger = slog.Default()
@@ -178,6 +215,8 @@ func runLifecycle(
 		slog.String("addr", addr),
 		slog.Int("workers", len(workers)),
 	)
+
+	pprofSrv.Start()
 
 	var workerWG sync.WaitGroup
 	for _, w := range workers {
@@ -237,6 +276,20 @@ func runLifecycle(
 		if err := db.Close(); err != nil {
 			exitCode = 1
 		}
+	}
+
+	if pprofSrv != nil {
+		pprofShutdownCtx, cancelPprof := context.WithTimeout(
+			context.Background(),
+			httpShutdownTimeout,
+		)
+		if err := pprofSrv.Shutdown(pprofShutdownCtx); err != nil {
+			logger.Error("Profiling server shutdown failed",
+				slog.String("addr", pprofSrv.Addr()),
+				slog.String(logging.FieldError, err.Error()),
+			)
+		}
+		cancelPprof()
 	}
 
 	return exitCode

@@ -31,6 +31,10 @@ func TestLoadFromLookup_BlankValuesUseDefaults(t *testing.T) {
 		"WORKER_COUNT":             "",
 		"LOG_LEVEL":                "  ",
 		"METRICS_REFRESH_INTERVAL": "\t",
+		"PPROF_ENABLED":            "  ",
+		"PPROF_ADDR":               "\t",
+		"PPROF_MUTEX_ENABLED":      "",
+		"PPROF_BLOCK_ENABLED":      " ",
 	}))
 	if err != nil {
 		t.Fatalf("LoadFromLookup() error = %v", err)
@@ -70,6 +74,10 @@ func TestLoadFromLookup_OverridesAllValues(t *testing.T) {
 		"METRICS_REFRESH_INTERVAL":   "10s",
 		"METRICS_QUERY_TIMEOUT":      "4s",
 		"HASH_ITERATIONS":            "250000",
+		"PPROF_ENABLED":              "true",
+		"PPROF_ADDR":                 "127.0.0.1:16060",
+		"PPROF_MUTEX_ENABLED":        "true",
+		"PPROF_BLOCK_ENABLED":        "true",
 	}
 
 	cfg, err := LoadFromLookup(mapLookup(env))
@@ -125,6 +133,10 @@ func TestLoadFromLookup_OverridesAllValues(t *testing.T) {
 	if cfg.HashIterations != 250000 {
 		t.Errorf("HashIterations = %d, want 250000", cfg.HashIterations)
 	}
+	if !cfg.PprofEnabled || cfg.PprofAddr != "127.0.0.1:16060" || !cfg.PprofMutexEnabled || !cfg.PprofBlockEnabled {
+		t.Errorf("pprof = (%v, %q, %v, %v), want (true, 127.0.0.1:16060, true, true)",
+			cfg.PprofEnabled, cfg.PprofAddr, cfg.PprofMutexEnabled, cfg.PprofBlockEnabled)
+	}
 
 	pool := cfg.DBPoolConfig()
 	if pool.MaxOpenConns != 40 || pool.MaxIdleConns != 10 || pool.ConnMaxLifetime != time.Hour {
@@ -154,6 +166,15 @@ func TestLoadFromLookup_InvalidValues(t *testing.T) {
 		{name: "retry max delay < base delay", env: map[string]string{"RETRY_BASE_DELAY": "2s", "RETRY_MAX_DELAY": "1s"}},
 		{name: "non-positive metrics interval", env: map[string]string{"METRICS_REFRESH_INTERVAL": "0s"}},
 		{name: "non-positive hash iterations", env: map[string]string{"HASH_ITERATIONS": "0"}},
+		{name: "invalid pprof enabled bool", env: map[string]string{"PPROF_ENABLED": "yes"}},
+		{name: "invalid pprof mutex enabled bool", env: map[string]string{"PPROF_MUTEX_ENABLED": "invalid"}},
+		{name: "invalid pprof block enabled bool", env: map[string]string{"PPROF_BLOCK_ENABLED": "2"}},
+		{name: "pprof wildcard ipv4 addr", env: map[string]string{"PPROF_ADDR": "0.0.0.0:6060"}},
+		{name: "pprof empty host addr", env: map[string]string{"PPROF_ADDR": ":6060"}},
+		{name: "pprof wildcard ipv6 addr", env: map[string]string{"PPROF_ADDR": "[::]:6060"}},
+		{name: "pprof non-loopback ip", env: map[string]string{"PPROF_ADDR": "192.168.1.10:6060"}},
+		{name: "pprof missing port", env: map[string]string{"PPROF_ADDR": "127.0.0.1"}},
+		{name: "pprof empty port", env: map[string]string{"PPROF_ADDR": "127.0.0.1:"}},
 	}
 
 	for _, tc := range tests {
@@ -162,5 +183,17 @@ func TestLoadFromLookup_InvalidValues(t *testing.T) {
 				t.Fatalf("LoadFromLookup(%v) expected error, got nil", tc.env)
 			}
 		})
+	}
+}
+
+func TestLoadFromLookup_PprofLoopbackVariants(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:6060", "127.0.0.1:0", "localhost:6060", "[::1]:6060"} {
+		cfg, err := LoadFromLookup(mapLookup(map[string]string{"PPROF_ADDR": addr}))
+		if err != nil {
+			t.Fatalf("LoadFromLookup(%q) unexpected error: %v", addr, err)
+		}
+		if cfg.PprofAddr != addr {
+			t.Errorf("PprofAddr = %q, want %q", cfg.PprofAddr, addr)
+		}
 	}
 }
