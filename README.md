@@ -79,7 +79,7 @@ curl -i -X POST http://localhost:8080/tasks \
 | `GET` | `/metrics` | Prometheus metrics endpoint |
 | `GET` | `/health` | Health check (`{"status":"ok"}`) |
 
-Built-in simulated task types (`internal/simulation`): `email.send`, `report.generate`, `image.process`, and `hash.sha256` (CPU-bound SHA-256 hashing for `CPU_HASH_DURATION`, default `100ms`).
+Built-in simulated task types (`internal/simulation`): `email.send`, `report.generate`, `image.process`, and `hash.sha256` (CPU-bound SHA-256 hashing for `HASH_ITERATIONS`, default `600000`).
 
 ## Testing & Benchmark
 

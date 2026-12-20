@@ -28,7 +28,7 @@ type config struct {
 }
 
 type Options struct {
-	CPUHashDuration time.Duration
+	HashIterations int
 }
 
 type simulation struct {
@@ -41,7 +41,7 @@ type simulation struct {
 
 func RegisterHandlers(registry *handler.Registry, emailRecorder EmailDeliveryRecorder) error {
 	return RegisterHandlersWithOptions(registry, emailRecorder, Options{
-		CPUHashDuration: DefaultCPUHashDuration,
+		HashIterations: DefaultHashIterations,
 	})
 }
 
@@ -88,7 +88,7 @@ func RegisterHandlersWithOptions(registry *handler.Registry, emailRecorder Email
 		},
 		{
 			taskType: TaskTypeHashSHA256,
-			handler:  NewCPUHashHandler(opts.CPUHashDuration),
+			handler:  NewCPUHashHandler(opts.HashIterations),
 		},
 	}
 

@@ -3,6 +3,7 @@ package simulation
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -14,30 +15,25 @@ import (
 	"github.com/HaseethVardhan/go-task-queue/internal/task"
 )
 
-func TestPerformSHA256Work_ChainsHashesForDuration(t *testing.T) {
-	const target = 20 * time.Millisecond
+func TestPerformSHA256Work_ChainsExactIterations(t *testing.T) {
+	for _, target := range []int{1, 1024, 2500} {
+		digest, done, err := performSHA256Work(context.Background(), target)
+		if err != nil {
+			t.Fatalf("performSHA256Work(%d) error = %v", target, err)
+		}
+		if done != target {
+			t.Fatalf("done = %d, want %d", done, target)
+		}
 
-	start := time.Now()
-	digest, iterations, err := performSHA256Work(context.Background(), target)
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("performSHA256Work() error = %v", err)
-	}
-	if elapsed < target {
-		t.Fatalf("elapsed = %v, want >= %v", elapsed, target)
-	}
-	if iterations < 2 {
-		t.Fatalf("iterations = %d, want >= 2", iterations)
-	}
-
-	// Independently replay the chained SHA-256 calculation from fixedHashInput
-	// to prove every iteration consumed the previous digest.
-	want := sha256.Sum256(fixedHashInput)
-	for i := uint64(1); i < iterations; i++ {
-		want = sha256.Sum256(want[:])
-	}
-	if digest != want {
-		t.Fatalf("final digest mismatch after %d iterations: got %x, want %x", iterations, digest, want)
+		// Independently replay the chained SHA-256 calculation from fixedHashInput
+		// to prove every iteration consumed the previous digest.
+		want := sha256.Sum256(fixedHashInput)
+		for i := 1; i < target; i++ {
+			want = sha256.Sum256(want[:])
+		}
+		if digest != want {
+			t.Fatalf("final digest mismatch after %d iterations: got %x, want %x", target, digest, want)
+		}
 	}
 }
 
@@ -46,7 +42,7 @@ func TestPerformSHA256Work_RespectsCancellation(t *testing.T) {
 	defer cancel()
 
 	start := time.Now()
-	_, iterations, err := performSHA256Work(ctx, 5*time.Second)
+	_, iterations, err := performSHA256Work(ctx, maxHashIterations)
 	elapsed := time.Since(start)
 
 	if !errors.Is(err, context.DeadlineExceeded) {
@@ -60,7 +56,7 @@ func TestPerformSHA256Work_RespectsCancellation(t *testing.T) {
 	}
 }
 
-func TestRegisterHandlers_IncludesHashSHA256Default100ms(t *testing.T) {
+func TestRegisterHandlers_IncludesHashSHA256Default600k(t *testing.T) {
 	rec := newMemoryEmailRecorder()
 	reg := handler.NewRegistry()
 	if err := RegisterHandlers(reg, rec); err != nil {
@@ -72,29 +68,25 @@ func TestRegisterHandlers_IncludesHashSHA256Default100ms(t *testing.T) {
 		t.Fatalf("Get(%s) error = %v", TaskTypeHashSHA256, err)
 	}
 
-	start := time.Now()
 	err = h(context.Background(), task.Task{
 		ID:      "task-hash-default",
 		Type:    TaskTypeHashSHA256,
 		Payload: json.RawMessage(`{}`),
 	})
-	elapsed := time.Since(start)
-
 	if err != nil {
 		t.Fatalf("Handle() error = %v", err)
-	}
-	if elapsed < DefaultCPUHashDuration {
-		t.Errorf("elapsed = %v, want >= %v", elapsed, DefaultCPUHashDuration)
 	}
 	if rec.calls != 0 {
 		t.Errorf("email recorder calls = %d, want 0", rec.calls)
 	}
 }
 
-func TestRegisterHandlersWithOptions_CustomCPUDuration(t *testing.T) {
+func TestRegisterHandlersWithOptions_CustomHashIterations(t *testing.T) {
+	const customIterations = 2500
+
 	reg := handler.NewRegistry()
 	if err := RegisterHandlersWithOptions(reg, nil, Options{
-		CPUHashDuration: 25 * time.Millisecond,
+		HashIterations: customIterations,
 	}); err != nil {
 		t.Fatalf("RegisterHandlersWithOptions() error = %v", err)
 	}
@@ -104,20 +96,24 @@ func TestRegisterHandlersWithOptions_CustomCPUDuration(t *testing.T) {
 		t.Fatalf("Get(%s) error = %v", TaskTypeHashSHA256, err)
 	}
 
-	start := time.Now()
 	if err := h(context.Background(), task.Task{
 		ID:   "task-hash-custom",
 		Type: TaskTypeHashSHA256,
 	}); err != nil {
 		t.Fatalf("Handle() error = %v", err)
 	}
-	if elapsed := time.Since(start); elapsed < 25*time.Millisecond {
-		t.Errorf("elapsed = %v, want >= 25ms", elapsed)
+
+	want := sha256.Sum256(fixedHashInput)
+	for i := 1; i < customIterations; i++ {
+		want = sha256.Sum256(want[:])
+	}
+	if got, wantSink := hashSink.Load(), binary.LittleEndian.Uint64(want[:8]); got != wantSink {
+		t.Errorf("hashSink = %d, want %d for %d iterations", got, wantSink, customIterations)
 	}
 }
 
 func TestCPUHashHandler_PayloadValidationAndFailures(t *testing.T) {
-	h := NewCPUHashHandler(10 * time.Millisecond)
+	h := NewCPUHashHandler(1000)
 
 	t.Run("invalid json", func(t *testing.T) {
 		err := h(context.Background(), task.Task{
@@ -130,25 +126,25 @@ func TestCPUHashHandler_PayloadValidationAndFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("negative durationMs", func(t *testing.T) {
+	t.Run("negative iterations", func(t *testing.T) {
 		err := h(context.Background(), task.Task{
-			ID:      "neg-duration",
+			ID:      "neg-iterations",
 			Type:    TaskTypeHashSHA256,
-			Payload: json.RawMessage(`{"durationMs":-1}`),
+			Payload: json.RawMessage(`{"iterations":-1}`),
 		})
 		if err == nil {
-			t.Fatal("expected error for negative durationMs")
+			t.Fatal("expected error for negative iterations")
 		}
 	})
 
-	t.Run("excessive durationMs", func(t *testing.T) {
+	t.Run("excessive iterations", func(t *testing.T) {
 		err := h(context.Background(), task.Task{
-			ID:      "too-long",
+			ID:      "too-many",
 			Type:    TaskTypeHashSHA256,
-			Payload: json.RawMessage(`{"durationMs":60001}`),
+			Payload: json.RawMessage(`{"iterations":100000001}`),
 		})
 		if err == nil {
-			t.Fatal("expected error for durationMs above maxDurationMs")
+			t.Fatal("expected error for iterations above maxHashIterations")
 		}
 	})
 
@@ -156,7 +152,7 @@ func TestCPUHashHandler_PayloadValidationAndFailures(t *testing.T) {
 		err := h(context.Background(), task.Task{
 			ID:      "bad-prob",
 			Type:    TaskTypeHashSHA256,
-			Payload: json.RawMessage(`{"durationMs":0,"failureProbability":1.5}`),
+			Payload: json.RawMessage(`{"iterations":0,"failureProbability":1.5}`),
 		})
 		if err == nil {
 			t.Fatal("expected error for failureProbability > 1")
@@ -167,7 +163,7 @@ func TestCPUHashHandler_PayloadValidationAndFailures(t *testing.T) {
 		err := h(context.Background(), task.Task{
 			ID:      "retry-fail",
 			Type:    TaskTypeHashSHA256,
-			Payload: json.RawMessage(`{"durationMs":5,"failureProbability":1.0}`),
+			Payload: json.RawMessage(`{"iterations":100,"failureProbability":1.0}`),
 		})
 		if !task.IsRetryable(err) {
 			t.Fatalf("error = %v, want retryable error", err)
@@ -178,7 +174,7 @@ func TestCPUHashHandler_PayloadValidationAndFailures(t *testing.T) {
 		err := h(context.Background(), task.Task{
 			ID:      "perm-fail",
 			Type:    TaskTypeHashSHA256,
-			Payload: json.RawMessage(`{"durationMs":5,"failureProbability":1.0,"permanent":true}`),
+			Payload: json.RawMessage(`{"iterations":100,"failureProbability":1.0,"permanent":true}`),
 		})
 		if !task.IsPermanent(err) {
 			t.Fatalf("error = %v, want permanent error", err)
@@ -187,7 +183,7 @@ func TestCPUHashHandler_PayloadValidationAndFailures(t *testing.T) {
 }
 
 func TestCPUHashHandler_ConcurrentExecution(t *testing.T) {
-	h := NewCPUHashHandler(15 * time.Millisecond)
+	h := NewCPUHashHandler(5000)
 
 	const workers = 4
 	var wg sync.WaitGroup
