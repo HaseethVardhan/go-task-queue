@@ -77,3 +77,41 @@ func TestParseTaskFromMap_AllFields(t *testing.T) {
 	}
 	_ = now
 }
+
+func TestParseClaimedTaskPositional_AllFields(t *testing.T) {
+	vals := []any{
+		"task-456",
+		"hash.sha256",
+		`{"iterations":10}`,
+		"idem-456",
+		"processing",
+		"2",
+		"1734700000000000",
+		"transient err",
+		"1734700001000000",
+		"worker-2",
+		"1734700031000000",
+		"4",
+		"1734699990000000",
+	}
+
+	got, err := parseClaimedTaskPositional(vals)
+	if err != nil {
+		t.Fatalf("parseClaimedTaskPositional() error = %v", err)
+	}
+	if got.ID != "task-456" || got.Type != "hash.sha256" || got.IdempotencyKey != "idem-456" {
+		t.Errorf("unexpected identity fields: %+v", got)
+	}
+	if got.Status != "processing" || got.Attempts != 2 || got.FencingToken != 4 {
+		t.Errorf("unexpected state fields: %+v", got)
+	}
+	if got.LastError == nil || *got.LastError != "transient err" {
+		t.Errorf("LastError = %v, want transient err", got.LastError)
+	}
+	if got.WorkerID == nil || *got.WorkerID != "worker-2" {
+		t.Errorf("WorkerID = %v, want worker-2", got.WorkerID)
+	}
+	if got.LastAttemptAt == nil || got.LeaseExpiresAt == nil || got.CreatedAt == nil {
+		t.Errorf("expected timestamp pointers to be populated: %+v", got)
+	}
+}

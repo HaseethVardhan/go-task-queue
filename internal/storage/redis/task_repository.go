@@ -279,12 +279,35 @@ func (r *TaskRepository) createInternal(ctx context.Context, t task.Task, strict
 		return task.Task{}, false, fmt.Errorf("unexpected created flag %T", items[0])
 	}
 
+	if createdInt == 1 {
+		if len(items) < 3 {
+			return task.Task{}, false, fmt.Errorf("unexpected create script result length: %d", len(items))
+		}
+		availParsed, ok1 := toInt64(items[1])
+		createdParsed, ok2 := toInt64(items[2])
+		if !ok1 || !ok2 {
+			return task.Task{}, false, fmt.Errorf("unexpected create timestamps: %v", items[1:3])
+		}
+		createdAt := time.UnixMicro(createdParsed).UTC()
+		return task.Task{
+			ID:             t.ID,
+			Type:           t.Type,
+			Payload:        payload,
+			IdempotencyKey: t.IdempotencyKey,
+			Status:         task.StatusPending,
+			Attempts:       0,
+			AvailableAt:    time.UnixMicro(availParsed).UTC(),
+			FencingToken:   0,
+			CreatedAt:      &createdAt,
+		}, true, nil
+	}
+
 	saved, err := parseTaskFromFlatFields(items[1:])
 	if err != nil {
 		return task.Task{}, false, err
 	}
 
-	return saved, createdInt == 1, nil
+	return saved, false, nil
 }
 
 func (r *TaskRepository) GetByID(ctx context.Context, id string) (task.Task, error) {
@@ -463,7 +486,7 @@ func (r *TaskRepository) ClaimNext(ctx context.Context, workerID string, leaseDu
 		return task.Task{}, false, nil
 	}
 
-	claimed, err := parseTaskFromFlatFields(items[3:])
+	claimed, err := parseClaimedTaskPositional(items[3:])
 	r.observeOpPhase(opClaimNext, phaseTotal, time.Since(opStart))
 	if err != nil {
 		return task.Task{}, false, fmt.Errorf("parse claimed task: %w", err)
@@ -635,6 +658,97 @@ func (r *TaskRepository) GetQueueStats(ctx context.Context) (storage.QueueStats,
 	}, nil
 }
 
+func parseClaimedTaskPositional(vals []any) (task.Task, error) {
+	if len(vals) < 13 {
+		return task.Task{}, fmt.Errorf("unexpected claimed task fields count: %d", len(vals))
+	}
+
+	asStr := func(v any) string {
+		switch x := v.(type) {
+		case string:
+			return x
+		case int64:
+			return strconv.FormatInt(x, 10)
+		default:
+			return ""
+		}
+	}
+
+	var t task.Task
+	t.ID = asStr(vals[0])
+	t.Type = asStr(vals[1])
+	if rawPayload := asStr(vals[2]); rawPayload != "" {
+		t.Payload = json.RawMessage(rawPayload)
+	} else {
+		t.Payload = json.RawMessage(`{}`)
+	}
+	t.IdempotencyKey = asStr(vals[3])
+	t.Status = asStr(vals[4])
+
+	if v := asStr(vals[5]); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return task.Task{}, fmt.Errorf("parse attempts %q: %w", v, err)
+		}
+		t.Attempts = n
+	}
+
+	if v := asStr(vals[6]); v != "" {
+		us, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return task.Task{}, fmt.Errorf("parse available_at_us %q: %w", v, err)
+		}
+		t.AvailableAt = time.UnixMicro(us).UTC()
+	}
+
+	if v := asStr(vals[7]); v != "" {
+		errCopy := v
+		t.LastError = &errCopy
+	}
+
+	if v := asStr(vals[8]); v != "" {
+		us, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return task.Task{}, fmt.Errorf("parse last_attempt_at_us %q: %w", v, err)
+		}
+		ts := time.UnixMicro(us).UTC()
+		t.LastAttemptAt = &ts
+	}
+
+	if v := asStr(vals[9]); v != "" {
+		wCopy := v
+		t.WorkerID = &wCopy
+	}
+
+	if v := asStr(vals[10]); v != "" {
+		us, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return task.Task{}, fmt.Errorf("parse lease_expires_at_us %q: %w", v, err)
+		}
+		ts := time.UnixMicro(us).UTC()
+		t.LeaseExpiresAt = &ts
+	}
+
+	if v := asStr(vals[11]); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return task.Task{}, fmt.Errorf("parse fencing_token %q: %w", v, err)
+		}
+		t.FencingToken = n
+	}
+
+	if v := asStr(vals[12]); v != "" {
+		us, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return task.Task{}, fmt.Errorf("parse created_at_us %q: %w", v, err)
+		}
+		ts := time.UnixMicro(us).UTC()
+		t.CreatedAt = &ts
+	}
+
+	return t, nil
+}
+
 func parseTaskFromFlatFields(flat []any) (task.Task, error) {
 	if len(flat)%2 != 0 {
 		return task.Task{}, fmt.Errorf("odd number of hash fields: %d", len(flat))
@@ -762,7 +876,7 @@ func computeIdempotencyHash(taskType string, payload json.RawMessage) string {
 
 func canonicalizeJSON(raw json.RawMessage) []byte {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte(`{}`)) {
 		return []byte(`{}`)
 	}
 

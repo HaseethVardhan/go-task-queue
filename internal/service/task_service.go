@@ -23,10 +23,15 @@ type TaskRepository interface {
 	CreateOrGet(ctx context.Context, t task.Task) (task.Task, bool, error)
 }
 
+type WorkNotifier interface {
+	Notify()
+}
+
 type TaskService struct {
-	repo    TaskRepository
-	metrics Metrics
-	logger  *slog.Logger
+	repo     TaskRepository
+	metrics  Metrics
+	logger   *slog.Logger
+	notifier WorkNotifier
 }
 
 func NewTaskService(repo TaskRepository) *TaskService {
@@ -46,6 +51,12 @@ func (s *TaskService) WithMetrics(m Metrics) *TaskService {
 
 func (s *TaskService) WithLogger(l *slog.Logger) *TaskService {
 	s.logger = l
+	return s
+}
+
+// WithNotifier registers a WorkNotifier invoked whenever a new task is created.
+func (s *TaskService) WithNotifier(n WorkNotifier) *TaskService {
+	s.notifier = n
 	return s
 }
 
@@ -75,13 +86,18 @@ func (s *TaskService) Submit(ctx context.Context, t task.Task) (task.Task, bool,
 	}
 
 	if created {
+		if s.notifier != nil {
+			s.notifier.Notify()
+		}
 		if s.metrics != nil {
 			s.metrics.TaskSubmitted(saved.Type)
 		}
-		s.log().Info("Task submitted",
-			slog.String(logging.FieldTaskID, saved.ID),
-			slog.String(logging.FieldTaskType, saved.Type),
-		)
+		if logger := s.log(); logger.Enabled(ctx, slog.LevelInfo) {
+			logger.LogAttrs(ctx, slog.LevelInfo, "Task submitted",
+				slog.String(logging.FieldTaskID, saved.ID),
+				slog.String(logging.FieldTaskType, saved.Type),
+			)
+		}
 	}
 
 	return saved, created, nil

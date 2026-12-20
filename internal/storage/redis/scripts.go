@@ -19,7 +19,7 @@ var (
 	// ARGV[6]: idemHash
 	// ARGV[7]: keyPrefix
 	// Returns:
-	//   {1, field, val, ...} when created
+	//   {1, availableAtUsStr, createdAtUsStr} when created
 	//   {0, field, val, ...} when idempotent match found
 	//   {"ERR_IDEMPOTENCY_CONFLICT"} when idempotency key conflicts
 	//   {"ERR_TASK_EXISTS"} when task ID already exists (when Create is called with strict=1 in ARGV[8])
@@ -100,12 +100,7 @@ if idempotencyKey ~= '' then
 	redis.call('SET', idemKey, id)
 end
 
-local fields = redis.call('HGETALL', taskKey)
-local res = {1}
-for i = 1, #fields do
-	res[#res + 1] = fields[i]
-end
-return res
+return {1, string.format('%.0f', availUs), string.format('%.0f', createdUs)}
 `)
 
 	// KEYS[1]: pendingKey()
@@ -118,7 +113,7 @@ return res
 	// ARGV[3]: maxAttempts
 	// ARGV[4]: keyPrefix
 	// Returns:
-	//   { exhaustedFlatArray, claimedFlag (0|1), leaseRecoveredFlag (0|1), taskFields... }
+	//   { exhaustedFlatArray, claimedFlag (0|1), leaseRecoveredFlag (0|1), id, type, payload, idempotency_key, status, attempts, available_at_us, last_error, last_attempt_at_us, worker_id, lease_expires_at_us, fencing_token, created_at_us }
 	//   where exhaustedFlatArray is { id1, type1, attempts1, lastError1, id2, ... }
 	claimNextScript = goredis.NewScript(`
 local function nowMicros()
@@ -165,8 +160,8 @@ local bestSource = nil
 local bestScore = nil
 local bestCreated = nil
 
--- 1. Reap expired processing tasks: fail exhausted ones, pick earliest recoverable one.
-local expired = redis.call('ZRANGEBYSCORE', processingKey, '-inf', nowUs, 'WITHSCORES')
+-- 1. Reap bounded batch of expired processing tasks: fail exhausted ones, pick earliest recoverable one.
+local expired = redis.call('ZRANGEBYSCORE', processingKey, '-inf', nowUs, 'WITHSCORES', 'LIMIT', 0, 32)
 for i = 1, #expired, 2 do
 	local id = expired[i]
 	local expScore = tonumber(expired[i + 1])
@@ -211,17 +206,57 @@ for i = 1, #expired, 2 do
 	end
 end
 
--- 2. Inspect earliest eligible pending task (scanning ties at minimum score).
+local customCount = nil
+local function getCustomCount()
+	if customCount == nil then
+		customCount = redis.call('ZCARD', pendingCustomKey)
+	end
+	return customCount
+end
+
+-- 2. Inspect earliest eligible task without scanning ties unless scores actually collide.
 local function checkReadyQueue(zkey, sourceName)
-	local first = redis.call('ZRANGEBYSCORE', zkey, '-inf', nowUs, 'WITHSCORES', 'LIMIT', 0, 1)
-	if #first == 0 then
+	local top = redis.call('ZRANGEBYSCORE', zkey, '-inf', nowUs, 'WITHSCORES', 'LIMIT', 0, 2)
+	if #top == 0 then
 		return
 	end
-	local minScore = tonumber(first[2])
-	local tied = redis.call('ZRANGEBYSCORE', zkey, minScore, minScore)
+	local firstID = top[1]
+	local minScore = tonumber(top[2])
+	local hasInternalTie = (#top >= 4 and tonumber(top[4]) == minScore)
+
+	if not hasInternalTie or (sourceName == 'pending' and getCustomCount() == 0) then
+		if not bestID or minScore < bestScore then
+			bestID = firstID
+			bestSource = sourceName
+			bestScore = minScore
+			bestCreated = nil
+			return
+		end
+		if minScore == bestScore then
+			if bestCreated == nil then
+				bestCreated = tonumber(redis.call('HGET', prefix .. 'task:' .. bestID, 'created_at_us')) or 0
+			end
+			local createdUs = tonumber(redis.call('HGET', prefix .. 'task:' .. firstID, 'created_at_us')) or 0
+			if lessCandidate(minScore, createdUs, firstID, bestScore, bestCreated, bestID) then
+				bestID = firstID
+				bestSource = sourceName
+				bestScore = minScore
+				bestCreated = createdUs
+			end
+		end
+		return
+	end
+
+	if bestID and minScore > bestScore then
+		return
+	end
+
+	local tied = redis.call('ZRANGEBYSCORE', zkey, minScore, minScore, 'LIMIT', 0, 32)
 	for _, id in ipairs(tied) do
-		local tk = prefix .. 'task:' .. id
-		local createdUs = tonumber(redis.call('HGET', tk, 'created_at_us')) or 0
+		local createdUs = tonumber(redis.call('HGET', prefix .. 'task:' .. id, 'created_at_us')) or 0
+		if bestID and minScore == bestScore and bestCreated == nil then
+			bestCreated = tonumber(redis.call('HGET', prefix .. 'task:' .. bestID, 'created_at_us')) or 0
+		end
 		if not bestID or lessCandidate(minScore, createdUs, id, bestScore, bestCreated, bestID) then
 			bestID = id
 			bestSource = sourceName
@@ -242,7 +277,9 @@ end
 local tk = prefix .. 'task:' .. bestID
 if bestSource == 'pending' then
 	redis.call('ZREM', pendingKey, bestID)
-	redis.call('ZREM', pendingCustomKey, bestID)
+	if getCustomCount() > 0 then
+		redis.call('ZREM', pendingCustomKey, bestID)
+	end
 elseif bestSource == 'retry_wait' then
 	redis.call('ZREM', retryWaitKey, bestID)
 else
@@ -266,12 +303,25 @@ if bestSource == 'processing' then
 	leaseRecovered = 1
 end
 
-local fields = redis.call('HGETALL', tk)
-local res = {exhausted, 1, leaseRecovered}
-for i = 1, #fields do
-	res[#res + 1] = fields[i]
-end
-return res
+local meta = redis.call('HMGET', tk, 'type', 'payload', 'idempotency_key', 'available_at_us', 'last_error', 'created_at_us')
+return {
+	exhausted,
+	1,
+	leaseRecovered,
+	bestID,
+	meta[1] or '',
+	meta[2] or '',
+	meta[3] or '',
+	'processing',
+	tostring(newAttempts),
+	meta[4] or '',
+	meta[5] or '',
+	string.format('%.0f', nowUs),
+	workerID,
+	string.format('%.0f', leaseExpUs),
+	tostring(newToken),
+	meta[6] or ''
+}
 `)
 
 	// KEYS[1]: taskKey(id)

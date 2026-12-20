@@ -5,13 +5,13 @@ A distributed task queue in Go supporting **PostgreSQL** and **Redis** storage b
 ## Key Features
 
 - **Pluggable Storage Backends:** Select between PostgreSQL (`STORAGE_BACKEND=postgres`) and Redis (`STORAGE_BACKEND=redis`) through configuration without changing worker or API service logic.
-- **Concurrent Workers & Safe Claiming:** Multiple workers poll storage concurrently and claim one ready task at a time without double-picking (PostgreSQL transactions with `FOR UPDATE SKIP LOCKED`; Redis atomic Lua scripts over Sorted Sets and Hashes). Each claim pass also reclaims expired tasks from crashed workers or moves exhausted ones to `failed`.
-- **Leases & Fencing:** Every claimed task receives a time-limited lease and an incrementing fencing token. Workers run background heartbeats to extend leases on long-running jobs, and any slow or crashed worker with an expired lease is prevented from overwriting the task later.
+- **Concurrent Workers & Safe Claiming:** Multiple workers claim ready tasks concurrently without double-picking (PostgreSQL transactions with `FOR UPDATE SKIP LOCKED`; Redis atomic Lua scripts over Sorted Sets and Hashes). An in-process sequence-guarded `Notifier` wakes idle workers immediately on new submissions, scheduled retries, and manual DLQ retries, paired with jittered adaptive fallback polling (`WORKER_POLL_INTERVAL` backing off up to `1s`) to eliminate idle polling waste. Each claim pass also reclaims a bounded batch of expired tasks from crashed workers or moves exhausted ones to `failed`.
+- **Leases & Fencing:** Every claimed task receives a time-limited lease and an incrementing fencing token. Workers arm a lazy heartbeat timer and only spawn background lease-renewal goroutines when execution exceeds `WORKER_HEARTBEAT_INTERVAL`, while fencing tokens prevent slow or crashed workers with expired leases from overwriting tasks later.
 - **Two-Layer Idempotency:** Task submissions require an idempotency key so duplicate requests return the existing task instead of creating copies, while rejecting mismatched payloads. On the execution side, `email.send` tasks track a unique delivery key so retries or crash recoveries never duplicate side effects.
 - **Delivery Semantics:** Provides **at-least-once** task execution. If a worker crashes after performing an external side effect and before completing the task, another worker will reclaim and re-execute the task after lease expiration (making downstream idempotency keys essential for side-effecting handlers).
 - **Retries & Dead Letter Queue (DLQ):** Retryable errors are rescheduled for later using exponential backoff with decorrelated jitter, allowing workers to immediately move on to other tasks. Permanent failures and tasks that exhaust all retry attempts enter the Dead Letter Queue, where they can be inspected and manually retried while keeping their failure history.
 - **Graceful Shutdown:** On shutdown, the server stops accepting new task submissions and manual DLQ retries while keeping read endpoints available. Active workers continue heartbeating and draining in-flight tasks up to a timeout, leaving any unfinished tasks to recover safely once their leases expire.
-- **Observability:** Exposes Prometheus metrics (task throughput, execution latency, repository operation latency, queue depth, busy workers, lease recoveries, and PostgreSQL/Redis pool statistics) backed by a periodic queue stats poller, alongside structured JSON logging.
+- **Observability:** Exposes Prometheus metrics (task throughput, execution latency, repository operation latency, queue depth, busy workers, lease recoveries, and PostgreSQL/Redis pool statistics) backed by a periodic queue stats poller, alongside batched async structured JSON logging (`AsyncWriter`) with level-guarded `LogAttrs` to avoid blocking hot paths.
 
 ## Architecture
 
@@ -111,7 +111,7 @@ The Redis backend (`internal/storage/redis`) preserves GoTask's state model (`pe
 - `gotask:processing` (**Sorted Set**): Active in-flight task IDs scored by `lease_expires_at` (Unix microseconds) for O(log N) lease expiration checks.
 - `gotask:dlq` (**Sorted Set**): Failed task IDs scored for descending DLQ pagination.
 - `gotask:idem:{key}` & `gotask:email_delivery:{key}` (**Strings**): Submission and execution idempotency keys mapping to task IDs without duplicating payloads; submission idempotency checks canonicalized JSON equality atomically in Lua.
-- **Lua scripts** (`redis.NewScript`): Provide atomic claiming, lease renewal, fencing-checked completion/retry/failure, DLQ manual retry, and queue depth stats.
+- **Lua scripts** (`redis.NewScript`): Provide atomic claiming (bounded expired-lease reaping, tie-free fast-path ZSET selection, and positional `HMGET` without `HGETALL` overhead), creation without redundant read-back, lease renewal, fencing-checked completion/retry/failure, DLQ manual retry, and queue depth stats.
 
 ### Durability Guarantees: PostgreSQL vs. Redis
 
@@ -197,7 +197,7 @@ internal/
   api/             # HTTP server, routes, request validation, shutdown gating
   config/          # Environment variable loading & cross-field validation
   handler/         # Task type -> handler registry
-  logging/         # Structured JSON slog logger & field keys
+  logging/         # Structured JSON slog logger, batched AsyncWriter & field keys
   metrics/         # Prometheus collector & /metrics handler
   queue/           # Standalone bounded in-memory FIFO queue
   service/         # Task submission orchestration
@@ -207,7 +207,7 @@ internal/
     redis/         # Redis client, Lua atomic scripts, task claiming, leases, DLQ, and stats
     repotest/      # Shared repository contract test suite for all backends
   task/            # Task model, status constants, error types, retry backoff policy
-  worker/          # Poll loop, panic recovery, lease heartbeat, graceful drain
+  worker/          # Event-driven wakeup Notifier, adaptive poll loop, panic recovery, lazy heartbeat, graceful drain
 migrations/        # SQL up/down schema migrations (000001 - 000007)
 test/e2e/          # End-to-end tests against PostgreSQL (DLQ, idempotency, metrics)
 ```

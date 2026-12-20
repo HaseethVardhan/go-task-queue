@@ -316,3 +316,43 @@ func TestTaskService_Submit_LogsOnlyOnNewCreation(t *testing.T) {
 		}
 	})
 }
+
+type mockNotifier struct {
+	calls int
+}
+
+func (m *mockNotifier) Notify() {
+	m.calls++
+}
+
+func TestTaskService_Submit_NotifiesOnlyOnNewCreation(t *testing.T) {
+	n := &mockNotifier{}
+	svc := NewTaskService(&mockTaskRepository{}).WithNotifier(n)
+
+	if _, created, err := svc.Submit(context.Background(), task.Task{
+		ID:             "task-n-1",
+		Type:           "email.send",
+		IdempotencyKey: "idem-n-1",
+	}); err != nil || !created {
+		t.Fatalf("Submit() created=%v err=%v", created, err)
+	}
+	if n.calls != 1 {
+		t.Errorf("notifier calls = %d, want 1", n.calls)
+	}
+
+	dupSvc := NewTaskService(&mockTaskRepository{
+		createOrGetFunc: func(context.Context, task.Task) (task.Task, bool, error) {
+			return task.Task{ID: "existing", Type: "email.send", Status: task.StatusPending}, false, nil
+		},
+	}).WithNotifier(n)
+	if _, created, err := dupSvc.Submit(context.Background(), task.Task{
+		ID:             "task-n-2",
+		Type:           "email.send",
+		IdempotencyKey: "idem-n-dup",
+	}); err != nil || created {
+		t.Fatalf("dup Submit() created=%v err=%v", created, err)
+	}
+	if n.calls != 1 {
+		t.Errorf("notifier calls after duplicate = %d, want 1", n.calls)
+	}
+}

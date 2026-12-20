@@ -74,3 +74,21 @@ func TestParseLevelAndNewWithLevel(t *testing.T) {
 		t.Fatal("expected warn log to be emitted at WARN level")
 	}
 }
+
+func TestAsyncWriter_BatchesAndFlushesOnClose(t *testing.T) {
+	var buf bytes.Buffer
+	aw := logging.NewAsyncWriter(&buf)
+	logger := logging.New(aw)
+
+	logger.Info("first event", slog.String(logging.FieldTaskID, "t-1"))
+	logger.Info("second event", slog.String(logging.FieldTaskID, "t-2"))
+
+	if err := aw.Close(); err != nil {
+		t.Fatalf("AsyncWriter.Close() error = %v", err)
+	}
+
+	out := buf.String()
+	if !bytes.Contains([]byte(out), []byte("first event")) || !bytes.Contains([]byte(out), []byte("second event")) {
+		t.Fatalf("expected both log events after Close(), got %q", out)
+	}
+}

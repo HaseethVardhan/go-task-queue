@@ -33,10 +33,15 @@ const (
 	defaultMaxDLQLimit               = 1000
 )
 
+type WorkNotifier interface {
+	Notify()
+}
+
 type Handler struct {
 	taskService         TaskSubmitter
 	taskGetter          TaskGetter
 	metricsHandler      http.Handler
+	notifier            WorkNotifier
 	backend             string
 	maxRequestBodyBytes int64
 	defaultDLQLimit     int
@@ -64,6 +69,12 @@ func NewHandler(taskService TaskSubmitter, taskGetter TaskGetter) *Handler {
 
 func (h *Handler) WithMetricsHandler(metricsHandler http.Handler) *Handler {
 	h.metricsHandler = metricsHandler
+	return h
+}
+
+// WithNotifier registers a WorkNotifier invoked when a DLQ task is manually retried.
+func (h *Handler) WithNotifier(n WorkNotifier) *Handler {
+	h.notifier = n
 	return h
 }
 
@@ -148,18 +159,15 @@ func (h *Handler) submitTask(w http.ResponseWriter, r *http.Request) {
 		maxBodyBytes = defaultMaxRequestBodyBytes
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
-
-	var req submitTaskRequest
-
-	decoder := json.NewDecoder(r.Body)
-	if err := decoder.Decode(&req); err != nil {
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
 		http.Error(w, "invalid JSON request body", http.StatusBadRequest)
 		return
 	}
 
-	// Reject requests containing multiple JSON values.
-	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
-		http.Error(w, "request body must contain a single JSON object", http.StatusBadRequest)
+	var req submitTaskRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		http.Error(w, "invalid JSON request body", http.StatusBadRequest)
 		return
 	}
 
@@ -320,6 +328,10 @@ func (h *Handler) retryDLQTask(w http.ResponseWriter, r *http.Request) {
 
 		http.Error(w, "failed to retry DLQ task", http.StatusInternalServerError)
 		return
+	}
+
+	if h.notifier != nil {
+		h.notifier.Notify()
 	}
 
 	writeJSON(w, http.StatusOK, t)

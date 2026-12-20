@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	randv2 "math/rand/v2"
 	"sync/atomic"
 	"time"
 
@@ -53,6 +54,7 @@ type Worker struct {
 	ForceExitGrace    time.Duration
 	PollInterval      time.Duration
 	ErrorPollInterval time.Duration
+	Notifier          *Notifier
 	Metrics           Metrics
 	Logger            *slog.Logger
 }
@@ -118,6 +120,12 @@ func (w *Worker) WithForceExitGrace(grace time.Duration) *Worker {
 func (w *Worker) WithPollIntervals(pollInterval, errorPollInterval time.Duration) *Worker {
 	w.PollInterval = pollInterval
 	w.ErrorPollInterval = errorPollInterval
+	return w
+}
+
+// WithNotifier attaches a work Notifier to wake this worker immediately on new tasks.
+func (w *Worker) WithNotifier(n *Notifier) *Worker {
+	w.Notifier = n
 	return w
 }
 
@@ -204,30 +212,69 @@ func generateWorkerID(id int) string {
 
 func (w *Worker) Start(ctx context.Context) {
 	workerID := w.workerID()
+	basePoll := w.pollInterval()
+	maxIdlePoll := basePoll * 8
+	if maxIdlePoll > time.Second {
+		maxIdlePoll = time.Second
+	}
+	if maxIdlePoll < basePoll {
+		maxIdlePoll = basePoll
+	}
+	idlePoll := basePoll
+	wokenByNotify := false
+
+	pollTimer := time.NewTimer(0)
+	if !pollTimer.Stop() {
+		select {
+		case <-pollTimer.C:
+		default:
+		}
+	}
+	defer pollTimer.Stop()
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return
 		}
 
+		seenSeq := w.Notifier.Seq()
 		t, ok, err := w.Repo.ClaimNext(ctx, workerID, w.leaseDuration())
 		if err != nil {
 			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
 				return
 			}
 
-			if !sleep(ctx, w.errorPollInterval()) {
+			idlePoll = basePoll
+			wokenByNotify = false
+			if !sleepWithTimer(ctx, pollTimer, w.errorPollInterval()) {
 				return
 			}
 			continue
 		}
 
 		if !ok {
-			if !sleep(ctx, w.pollInterval()) {
+			var cont bool
+			cont, wokenByNotify = w.Notifier.WaitWithTimer(ctx, seenSeq, pollTimer, jitterDuration(idlePoll))
+			if !cont {
 				return
+			}
+			if wokenByNotify {
+				idlePoll = basePoll
+			} else if idlePoll < maxIdlePoll {
+				idlePoll *= 2
+				if idlePoll > maxIdlePoll {
+					idlePoll = maxIdlePoll
+				}
 			}
 			continue
 		}
+
+		idlePoll = basePoll
+		if !wokenByNotify && w.Notifier != nil {
+			// Work found on fallback poll (e.g. external producer or delayed retry); wake a peer.
+			w.Notifier.Notify()
+		}
+		wokenByNotify = false
 
 		w.processTask(ctx, t)
 	}
@@ -249,12 +296,15 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 		attempt = 1
 	}
 
-	w.log().Info("Task execution started",
-		slog.String(logging.FieldTaskID, t.ID),
-		slog.String(logging.FieldTaskType, t.Type),
-		slog.String(logging.FieldWorkerID, workerID),
-		slog.Int(logging.FieldAttempt, attempt),
-	)
+	logger := w.log()
+	if logger.Enabled(ctx, slog.LevelInfo) {
+		logger.LogAttrs(ctx, slog.LevelInfo, "Task execution started",
+			slog.String(logging.FieldTaskID, t.ID),
+			slog.String(logging.FieldTaskType, t.Type),
+			slog.String(logging.FieldWorkerID, workerID),
+			slog.Int(logging.FieldAttempt, attempt),
+		)
+	}
 
 	h, err := w.Registry.Get(t.Type)
 	if err != nil {
@@ -267,14 +317,28 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 	taskCtx, cancelTask := context.WithCancel(context.Background())
 	defer cancelTask()
 
-	hbCtx, stopHB := context.WithCancel(context.Background())
-	hbDone := make(chan struct{})
+	hbInterval := w.heartbeatInterval()
+	hbTimer := time.NewTimer(hbInterval)
+	defer hbTimer.Stop()
+
+	var hbStarted bool
+	var hbCtx context.Context
+	var stopHB context.CancelFunc
+	var hbDone chan struct{}
 	var leaseLost atomic.Bool
 
-	go func() {
-		defer close(hbDone)
-		w.runHeartbeat(hbCtx, t.ID, workerID, fencingToken, cancelTask, &leaseLost)
-	}()
+	startHeartbeat := func() {
+		if hbStarted {
+			return
+		}
+		hbStarted = true
+		hbCtx, stopHB = context.WithCancel(context.Background())
+		hbDone = make(chan struct{})
+		go func() {
+			defer close(hbDone)
+			w.runHeartbeatImmediate(hbCtx, t.ID, workerID, fencingToken, hbInterval, cancelTask, &leaseLost)
+		}()
+	}
 
 	resCh := make(chan error, 1)
 	execStart := time.Now()
@@ -291,28 +355,47 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 	var handlerFinished bool
 	var shutdownTimedOut bool
 
-	select {
-	case handlerErr = <-resCh:
-		handlerFinished = true
-	case <-ctx.Done():
-		timer := time.NewTimer(w.shutdownTimeout())
+waitLoop:
+	for {
 		select {
 		case handlerErr = <-resCh:
-			timer.Stop()
+			hbTimer.Stop()
 			handlerFinished = true
-		case <-timer.C:
-			shutdownTimedOut = true
-			cancelTask()
-			stopHB()
-			<-hbDone
+			break waitLoop
+		case <-hbTimer.C:
+			startHeartbeat()
+		case <-ctx.Done():
+			shutdownTimer := time.NewTimer(w.shutdownTimeout())
+		drainLoop:
+			for {
+				select {
+				case handlerErr = <-resCh:
+					shutdownTimer.Stop()
+					hbTimer.Stop()
+					handlerFinished = true
+					break drainLoop
+				case <-hbTimer.C:
+					startHeartbeat()
+				case <-shutdownTimer.C:
+					hbTimer.Stop()
+					shutdownTimedOut = true
+					cancelTask()
+					if hbStarted {
+						stopHB()
+						<-hbDone
+					}
 
-			grace := time.NewTimer(w.forceExitGrace())
-			select {
-			case <-resCh:
-				grace.Stop()
-				handlerFinished = true
-			case <-grace.C:
+					grace := time.NewTimer(w.forceExitGrace())
+					select {
+					case <-resCh:
+						grace.Stop()
+						handlerFinished = true
+					case <-grace.C:
+					}
+					break drainLoop
+				}
 			}
+			break waitLoop
 		}
 	}
 
@@ -324,8 +407,10 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 		}
 	}
 
-	stopHB()
-	<-hbDone
+	if hbStarted {
+		stopHB()
+		<-hbDone
+	}
 
 	if shutdownTimedOut {
 		return
@@ -339,14 +424,16 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 	defer cancelFinalize()
 
 	if handlerErr != nil {
-		w.log().Warn("Task execution failed",
-			slog.String(logging.FieldTaskID, t.ID),
-			slog.String(logging.FieldTaskType, t.Type),
-			slog.String(logging.FieldWorkerID, workerID),
-			slog.Int(logging.FieldAttempt, attempt),
-			slog.Int64(logging.FieldDurationMs, execDuration.Milliseconds()),
-			slog.String(logging.FieldError, handlerErr.Error()),
-		)
+		if logger.Enabled(finalizeCtx, slog.LevelWarn) {
+			logger.LogAttrs(finalizeCtx, slog.LevelWarn, "Task execution failed",
+				slog.String(logging.FieldTaskID, t.ID),
+				slog.String(logging.FieldTaskType, t.Type),
+				slog.String(logging.FieldWorkerID, workerID),
+				slog.Int(logging.FieldAttempt, attempt),
+				slog.Int64(logging.FieldDurationMs, execDuration.Milliseconds()),
+				slog.String(logging.FieldError, handlerErr.Error()),
+			)
+		}
 		w.handleTaskError(finalizeCtx, t, workerID, fencingToken, handlerErr)
 		return
 	}
@@ -358,42 +445,55 @@ func (w *Worker) processTask(ctx context.Context, t task.Task) {
 		w.Metrics.TaskCompleted(t.Type)
 	}
 
-	w.log().Info("Task execution completed",
-		slog.String(logging.FieldTaskID, t.ID),
-		slog.String(logging.FieldTaskType, t.Type),
-		slog.String(logging.FieldWorkerID, workerID),
-		slog.Int(logging.FieldAttempt, attempt),
-		slog.Int64(logging.FieldDurationMs, execDuration.Milliseconds()),
-	)
+	if logger.Enabled(finalizeCtx, slog.LevelInfo) {
+		logger.LogAttrs(finalizeCtx, slog.LevelInfo, "Task execution completed",
+			slog.String(logging.FieldTaskID, t.ID),
+			slog.String(logging.FieldTaskType, t.Type),
+			slog.String(logging.FieldWorkerID, workerID),
+			slog.Int(logging.FieldAttempt, attempt),
+			slog.Int64(logging.FieldDurationMs, execDuration.Milliseconds()),
+		)
+	}
 }
 
-func (w *Worker) runHeartbeat(
+func (w *Worker) runHeartbeatImmediate(
 	ctx context.Context,
 	taskID string,
 	workerID string,
 	fencingToken int64,
+	interval time.Duration,
 	cancelTask context.CancelFunc,
 	leaseLost *atomic.Bool,
 ) {
-	ticker := time.NewTicker(w.heartbeatInterval())
-	defer ticker.Stop()
-
 	leaseDuration := w.leaseDuration()
+	renew := func() bool {
+		if err := w.Repo.RenewLease(ctx, taskID, workerID, fencingToken, leaseDuration); err != nil {
+			if ctx.Err() != nil {
+				return false
+			}
+			if errors.Is(err, task.ErrLeaseLost) {
+				leaseLost.Store(true)
+				cancelTask()
+				return false
+			}
+		}
+		return true
+	}
+
+	if !renew() {
+		return
+	}
+
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := w.Repo.RenewLease(ctx, taskID, workerID, fencingToken, leaseDuration); err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				if errors.Is(err, task.ErrLeaseLost) {
-					leaseLost.Store(true)
-					cancelTask()
-					return
-				}
+			if !renew() {
+				return
 			}
 		}
 	}
@@ -434,16 +534,25 @@ func (w *Worker) handleTaskError(ctx context.Context, t task.Task, workerID stri
 	if retryErr := w.Repo.ScheduleRetry(ctx, t.ID, workerID, fencingToken, availableAt, err.Error()); retryErr != nil {
 		return
 	}
+	if w.Notifier != nil {
+		if delay <= 0 {
+			w.Notifier.Notify()
+		} else {
+			time.AfterFunc(delay, w.Notifier.Notify)
+		}
+	}
 	if w.Metrics != nil {
 		w.Metrics.TaskRetried(t.Type)
 	}
-	w.log().Warn("Retry scheduled",
-		slog.String(logging.FieldTaskID, t.ID),
-		slog.String(logging.FieldTaskType, t.Type),
-		slog.String(logging.FieldWorkerID, workerID),
-		slog.Int(logging.FieldAttempt, attempts),
-		slog.String(logging.FieldError, err.Error()),
-	)
+	if logger := w.log(); logger.Enabled(ctx, slog.LevelWarn) {
+		logger.LogAttrs(ctx, slog.LevelWarn, "Retry scheduled",
+			slog.String(logging.FieldTaskID, t.ID),
+			slog.String(logging.FieldTaskType, t.Type),
+			slog.String(logging.FieldWorkerID, workerID),
+			slog.Int(logging.FieldAttempt, attempts),
+			slog.String(logging.FieldError, err.Error()),
+		)
+	}
 }
 
 func (w *Worker) failTask(ctx context.Context, t task.Task, workerID string, fencingToken int64, attempt int, err error) {
@@ -453,17 +562,42 @@ func (w *Worker) failTask(ctx context.Context, t task.Task, workerID string, fen
 	if w.Metrics != nil {
 		w.Metrics.TaskFailed(t.Type)
 	}
-	w.log().Error("Task permanently failed",
-		slog.String(logging.FieldTaskID, t.ID),
-		slog.String(logging.FieldTaskType, t.Type),
-		slog.String(logging.FieldWorkerID, workerID),
-		slog.Int(logging.FieldAttempt, attempt),
-		slog.String(logging.FieldError, err.Error()),
-	)
+	if logger := w.log(); logger.Enabled(ctx, slog.LevelError) {
+		logger.LogAttrs(ctx, slog.LevelError, "Task permanently failed",
+			slog.String(logging.FieldTaskID, t.ID),
+			slog.String(logging.FieldTaskType, t.Type),
+			slog.String(logging.FieldWorkerID, workerID),
+			slog.Int(logging.FieldAttempt, attempt),
+			slog.String(logging.FieldError, err.Error()),
+		)
+	}
+}
+
+func jitterDuration(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 0
+	}
+	quarter := int64(d / 4)
+	if quarter <= 0 {
+		return d
+	}
+	return d - time.Duration(quarter) + time.Duration(randv2Int64N(quarter*2+1))
+}
+
+func randv2Int64N(n int64) int64 {
+	return randv2.Int64N(n)
 }
 
 func sleep(ctx context.Context, duration time.Duration) bool {
-	timer := time.NewTimer(duration)
+	return sleepWithTimer(ctx, nil, duration)
+}
+
+func sleepWithTimer(ctx context.Context, timer *time.Timer, duration time.Duration) bool {
+	if timer == nil {
+		timer = time.NewTimer(duration)
+	} else {
+		timer.Reset(duration)
+	}
 	defer timer.Stop()
 
 	select {

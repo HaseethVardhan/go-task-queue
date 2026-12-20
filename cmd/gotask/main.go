@@ -52,7 +52,8 @@ func main() {
 		os.Exit(1)
 	}
 
-	logger := logging.NewWithLevel(os.Stdout, cfg.LogLevel)
+	logWriter := logging.NewAsyncWriter(os.Stdout)
+	logger := logging.NewWithLevel(logWriter, cfg.LogLevel)
 	slog.SetDefault(logger)
 
 	signalCtx, stop := signal.NotifyContext(
@@ -65,6 +66,7 @@ func main() {
 	collector := metrics.New()
 	repo, storageCloser, cleanup, err := initStorageBackend(signalCtx, cfg, collector, logger)
 	if err != nil {
+		_ = logWriter.Close()
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
@@ -76,16 +78,22 @@ func main() {
 	}); err != nil {
 		cleanup()
 		_ = storageCloser.Close()
+		_ = logWriter.Close()
 		fmt.Fprintf(os.Stderr, "register simulation handlers: %v\n", err)
 		os.Exit(1)
 	}
 
 	mux := http.NewServeMux()
 
-	taskService := service.NewTaskService(repo).WithMetrics(collector).WithLogger(logger)
+	workNotifier := worker.NewNotifier(cfg.WorkerCount)
+	taskService := service.NewTaskService(repo).
+		WithMetrics(collector).
+		WithLogger(logger).
+		WithNotifier(workNotifier)
 	apiHandler := api.NewHandler(taskService, repo).
 		WithBackend(cfg.StorageBackend).
 		WithMetricsHandler(collector.Handler()).
+		WithNotifier(workNotifier).
 		WithMaxRequestBodyBytes(cfg.MaxRequestBodyBytes).
 		WithDLQLimits(cfg.DLQDefaultLimit, cfg.DLQMaxLimit)
 	apiHandler.RegisterRoutes(mux)
@@ -98,6 +106,7 @@ func main() {
 	if err != nil {
 		cleanup()
 		_ = storageCloser.Close()
+		_ = logWriter.Close()
 		fmt.Fprintf(os.Stderr, "listen on %s: %v\n", server.Addr, err)
 		os.Exit(1)
 	}
@@ -113,7 +122,8 @@ func main() {
 			WithShutdownTimeout(cfg.WorkerShutdownTimeout).
 			WithFinalizeTimeout(cfg.WorkerFinalizeTimeout).
 			WithForceExitGrace(cfg.WorkerForceExitGrace).
-			WithPollIntervals(cfg.WorkerPollInterval, cfg.WorkerErrorPollInterval),
+			WithPollIntervals(cfg.WorkerPollInterval, cfg.WorkerErrorPollInterval).
+			WithNotifier(workNotifier),
 		)
 	}
 
@@ -142,6 +152,7 @@ func main() {
 	)
 
 	cleanup()
+	_ = logWriter.Close()
 
 	if exitCode != 0 {
 		os.Exit(exitCode)

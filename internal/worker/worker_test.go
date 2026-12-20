@@ -1841,3 +1841,52 @@ func TestWorker_CustomTimeoutsAndPollIntervals(t *testing.T) {
 		t.Errorf("errorPollInterval() = %v, want 50ms", w.errorPollInterval())
 	}
 }
+
+func TestWorker_NotifierWakesIdleWorkerImmediately(t *testing.T) {
+	repo := &mockTaskRepository{}
+	notifier := NewNotifier(4)
+	w, reg := newTestWorker(t, repo)
+	// Very long fallback poll interval so test fails if worker relies on polling.
+	w.WithPollIntervals(5*time.Second, 5*time.Second).WithNotifier(notifier)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	processed := make(chan string, 1)
+	if err := reg.Register("fast.job", func(ctx context.Context, got task.Task) error {
+		processed <- got.ID
+		cancel()
+		return nil
+	}); err != nil {
+		t.Fatalf("Register() error = %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.Start(ctx)
+	}()
+
+	// Let worker enter idle wait on the 5s poll timer.
+	time.Sleep(30 * time.Millisecond)
+
+	repo.mu.Lock()
+	repo.tasks = append(repo.tasks, task.Task{ID: "task-wakeup-1", Type: "fast.job"})
+	repo.mu.Unlock()
+	notifier.Notify()
+
+	select {
+	case id := <-processed:
+		if id != "task-wakeup-1" {
+			t.Fatalf("processed task = %q, want task-wakeup-1", id)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("idle worker was not woken immediately by Notifier")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("worker did not exit after cancel")
+	}
+}
